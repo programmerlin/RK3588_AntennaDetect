@@ -20,7 +20,9 @@ else()
     set(RGA_LINK_LIBRARY "${RGA_ROOT}/lib/librga.so")
 endif()
 
-add_subdirectory(../dma_buffer_pool dma_pool)
+if(NOT TARGET dma_buffer_pool_lib)
+    add_subdirectory(../dma_buffer_pool dma_pool)
+endif()
 find_package(Threads REQUIRED)
 
 add_library(rga_image_utils STATIC

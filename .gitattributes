@@ -3,3 +3,4 @@
 /rga_validation/build.sh text eol=lf
 /rknn_validation/build.sh text eol=lf
 /USB_HikCamera/build.sh text eol=lf
+/Antenna_Visioner/build.sh text eol=lf

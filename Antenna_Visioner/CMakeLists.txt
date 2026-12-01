@@ -1,76 +1,63 @@
-cmake_minimum_required(VERSION 3.4.1)
+cmake_minimum_required(VERSION 3.10)
+project(Antenna_Visioner LANGUAGES C CXX)
 
-project(Antenna_Visioner)
-
-set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wl,--allow-shlib-undefined")
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wl,--allow-shlib-undefined") 
 set(CMAKE_CXX_STANDARD 14)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# 设置安装路径
-if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-    message(STATUS "Running as STANDALONE project. Setting local install prefix.")
-    set(CMAKE_INSTALL_PREFIX ${CMAKE_CURRENT_SOURCE_DIR}/install)
-else()
-    message(STATUS "Running as SUB-PROJECT. Using parent's install prefix: ${CMAKE_INSTALL_PREFIX}")
+if(NOT TARGET_SOC)
+    set(TARGET_SOC rk3568)
+endif()
+if(NOT TARGET_SOC STREQUAL "rk3568" AND NOT TARGET_SOC STREQUAL "rk3588")
+    message(FATAL_ERROR "Unsupported TARGET_SOC: ${TARGET_SOC}")
+endif()
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
+    set(CMAKE_INSTALL_PREFIX "${CMAKE_CURRENT_SOURCE_DIR}/install/${TARGET_SOC}")
 endif()
 
-# RPATH 设置 (解决运行找不到库的问题)
-set(CMAKE_SKIP_INSTALL_RPATH FALSE)
-set(CMAKE_BUILD_WITH_INSTALL_RPATH TRUE)
+set(THIRD_PARTY "${CMAKE_CURRENT_SOURCE_DIR}/../3rdparty")
+set(RKNN_ROOT "${THIRD_PARTY}/rknpu2" CACHE PATH "RKNN SDK")
+set(HIKVISION_ROOT "${THIRD_PARTY}/libhikvision" CACHE PATH "MVS SDK")
+set(OPENCV_ROOT "${THIRD_PARTY}/opencv" CACHE PATH "OpenCV SDK")
+set(RGA_ROOT "${THIRD_PARTY}/librga" CACHE PATH "RGA SDK")
 
-# OpenCV 配置
-set(OpenCV_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../3rdparty/opencv/share/OpenCV)
-find_package(OpenCV REQUIRED)
-message(STATUS "OpenCV libraries found: ${OpenCV_LIBS}")
-set(OPENCV_LIB_SRC_DIR "${CMAKE_SOURCE_DIR}/../3rdparty/opencv/lib")
-
-add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../3rdparty/ 3rdparty.out)
-add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../3rdparty/utils/ utils.out)
-# add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../3rdparty/allocator/ allocator.out)
+if(NOT TARGET rga_image_utils)
+    add_subdirectory(../rga_validation rga_validation_build EXCLUDE_FROM_ALL)
+endif()
 if(NOT TARGET USB_HikCamera_lib)
-    add_subdirectory(../USB_HikCamera build_USB_HikCamera_lib)
+    add_subdirectory(../USB_HikCamera camera_build)
 endif()
 
-# 编译库
 add_library(Antenna_Visioner_lib STATIC
-    src/Antenna_visioner.cpp
-    src/postprocess.cc
-    src/yolov8_zero_copy.cc
-)
-
-target_compile_definitions(Antenna_Visioner_lib PUBLIC ZERO_COPY) #向编译器传递一个预处理宏(ZERO_COPY)定义
-
+    src/Antenna_visioner.cpp src/postprocess.cc src/yolov8_zero_copy.cc)
+target_compile_definitions(Antenna_Visioner_lib PUBLIC ZERO_COPY)
 target_include_directories(Antenna_Visioner_lib PUBLIC
-    ${LIBRKNNRT_INCLUDES}
-    ${LIBRGA_INCLUDES}
-    ${CMAKE_CURRENT_SOURCE_DIR}/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/../3rdparty
-    ${CMAKE_CURRENT_SOURCE_DIR}/../USB_HikCamera/include
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${RKNN_ROOT}/include"
 )
-
 target_link_libraries(Antenna_Visioner_lib PUBLIC
-    imageutils
-    fileutils
-    imagedrawing    
-    ${LIBRKNNRT}
-    ${OpenCV_LIBS}
-    dl
-    allocator_obj
-    USB_HikCamera_lib
-)
+    USB_HikCamera_lib rga_image_utils "${RKNN_ROOT}/lib/librknnrt.so")
 
-set(THREADS_PREFER_PTHREAD_FLAG ON)
-find_package(Threads REQUIRED)
-target_link_libraries(Antenna_Visioner_lib PUBLIC Threads::Threads)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    add_executable(Antenna_Visioner_demo src/test_demo.cpp)
+    target_link_libraries(Antenna_Visioner_demo PRIVATE
+        Antenna_Visioner_lib "${OPENCV_ROOT}/lib/libopencv_imgcodecs.so")
+    set_target_properties(Antenna_Visioner_demo PROPERTIES
+        INSTALL_RPATH "\$ORIGIN/lib;\$ORIGIN/lib/ThirdParty"
+        LINK_FLAGS "-Wl,-rpath-link,${HIKVISION_ROOT}/lib -Wl,-rpath-link,${HIKVISION_ROOT}/lib/ThirdParty -Wl,-rpath-link,${OPENCV_ROOT}/lib")
 
-# 编译可执行文件
-add_executable(Antenna_Visioner_demo src/test_demo.cpp)
-
-target_link_libraries(Antenna_Visioner_demo Antenna_Visioner_lib)
-
-# 安装规则
-install(TARGETS Antenna_Visioner_demo DESTINATION ./)
-install(DIRECTORY ${OPENCV_LIB_SRC_DIR}/ DESTINATION lib)
-install(DIRECTORY model/yolov8/ DESTINATION ./yolov8_model)
-
+    set(MODEL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/model/yolov8")
+    if(TARGET_SOC STREQUAL "rk3588")
+        set(ANTENNA_MODEL "${MODEL_DIR}/best_rk3588.rknn")
+        install(FILES "${RGA_ROOT}/lib/librga.so" DESTINATION lib)
+    else()
+        set(ANTENNA_MODEL "${MODEL_DIR}/best.rknn")
+    endif()
+    install(TARGETS Antenna_Visioner_lib ARCHIVE DESTINATION lib)
+    install(TARGETS Antenna_Visioner_demo RUNTIME DESTINATION .)
+    install(FILES "${ANTENNA_MODEL}" DESTINATION yolov8_model RENAME best.rknn)
+    install(FILES "${MODEL_DIR}/antenna.txt" "${MODEL_DIR}/antenna.jpg" DESTINATION yolov8_model)
+    install(FILES "${RKNN_ROOT}/lib/librknnrt.so" DESTINATION lib)
+    install(DIRECTORY "${HIKVISION_ROOT}/lib/" DESTINATION lib)
+    install(DIRECTORY "${OPENCV_ROOT}/lib/" DESTINATION lib
+        FILES_MATCHING PATTERN "libopencv_core.so*" PATTERN "libopencv_imgproc.so*" PATTERN "libopencv_imgcodecs.so*")
+endif()

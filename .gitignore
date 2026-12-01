@@ -8,3 +8,8 @@
 /USB_HikCamera/install/
 /USB_HikCamera/hikvision_image.jpg
 /USB_HikCamera/hik_camera_smoke.jpg
+/Antenna_Visioner/build/rk3568/
+/Antenna_Visioner/build/rk3588/
+/Antenna_Visioner/install/rk3568/
+/Antenna_Visioner/install/rk3588/
+/Antenna_Visioner/visioner_*.jpg
