@@ -3,11 +3,33 @@
 #include <unistd.h>
 #include <stdlib.h>
 #include <thread>
-#include "../3rdparty/libhikvision/include/MvCameraControl.h"
+#include <limits>
+#include <stdexcept>
 #include "HikCamera.h"
 #include "im2d.h"
-#include "../dma_buffer_pool/include/dma_buffer_pool.h"
+#include "dma_alloc.h"
 #include "drmrga.h"
+
+namespace {
+std::mutex sdkMutex;
+unsigned int sdkUsers = 0;
+
+bool acquireSdk()
+{
+    std::lock_guard<std::mutex> lock(sdkMutex);
+    if (sdkUsers == 0 && MV_CC_Initialize() != MV_OK)
+        return false;
+    ++sdkUsers;
+    return true;
+}
+
+void releaseSdk()
+{
+    std::lock_guard<std::mutex> lock(sdkMutex);
+    if (--sdkUsers == 0)
+        MV_CC_Finalize();
+}
+}
 
 HikCamera::HikCamera(int cameraIndex)
     : cameraDeviceIndex_(cameraIndex),  //私有成员变量初始化列表
@@ -25,6 +47,8 @@ HikCamera::~HikCamera()
         MV_CC_DestroyHandle(deviceHandle_);
         deviceHandle_ = nullptr;
     }
+    if (sdkAcquired_)
+        releaseSdk();
 }
 
 bool HikCamera::Camera_Init()
@@ -35,6 +59,14 @@ bool HikCamera::Camera_Init()
         printf("Camera has been initialled.\n");
         return false;
     }
+    if (!sdkAcquired_) {
+        if (!acquireSdk()) {
+            printf("MV_CC_Initialize failed\n");
+            return false;
+        }
+        sdkAcquired_ = true;
+    }
+    printf("MVS SDK version: 0x%08x\n", MV_CC_GetSDKVersion());
 
     /* 设备枚举 */
     MV_CC_DEVICE_INFO_LIST stDeviceList;
@@ -112,6 +144,13 @@ bool HikCamera::Camera_Open()
         printf("OpenDevice fail! nRet [%x]\n", nRet);
         return false;
     }
+    auto failOpen = [this]() {
+        sourcePool.destroy_pool();
+        yoloPool.destroy_pool();
+        pData_.reset();
+        MV_CC_CloseDevice(deviceHandle_);
+        return false;
+    };
 
     /*设置设备像素格式*/
     //设置图像像素格式为YUV422_YUYV_Packed格式
@@ -119,10 +158,17 @@ bool HikCamera::Camera_Open()
     if (MV_OK != nRet)
     {
         printf("Set PixelFormat fail! nRet [%x]\n", nRet);
+        return failOpen();
     }
     else
     {
         printf("[Config] Set PixelFormat to YUV422_YUYV_Packed success!\n");
+    }
+    MVCC_ENUMVALUE pixelFormat{};
+    if (MV_CC_GetEnumValue(deviceHandle_, "PixelFormat", &pixelFormat) != MV_OK ||
+        pixelFormat.nCurValue != PixelType_Gvsp_YUV422_YUYV_Packed) {
+        printf("Camera did not confirm YUYV422 pixel format\n");
+        return failOpen();
     }
 
     //设置自动增益
@@ -176,7 +222,7 @@ bool HikCamera::Camera_Open()
     if (MV_OK != nRet)
     {
         printf("[Warning] Set TriggerMode off fail! nRet [%x]\n", nRet);
-        return false;
+        return failOpen();
     }
     else
     {
@@ -187,13 +233,13 @@ bool HikCamera::Camera_Open()
     nRet = MV_CC_SetEnumValue(deviceHandle_, "BinningHorizontal", 2);
     if (MV_OK != nRet)    {
         printf("[Warning] Set BinningHorizontal fail! nRet [%x]\n", nRet);
-        return false;
+        return failOpen();
     }
     
     nRet = MV_CC_SetEnumValue(deviceHandle_, "BinningVertical", 2);
     if (MV_OK != nRet)    {
         printf("[Warning] Set BinningVertical fail! nRet [%x]\n", nRet);
-        return false;
+        return failOpen();
     }
 
     /* 获取图像大小 */
@@ -203,7 +249,7 @@ bool HikCamera::Camera_Open()
     if (MV_OK != nRet)
     {
         printf("Get PayloadSize fail! nRet [0x%x]\n", nRet);
-        return false;
+        return failOpen();
     }
     nPayloadSize_ = stParam.nCurValue;
     printf("PayloadSize = %d.\n", nPayloadSize_);//打印当前图像数据大小
@@ -216,38 +262,44 @@ bool HikCamera::Camera_Open()
     if (MV_OK != nRet)
     {
         printf("Get Width fail! nRet [0x%x]\n", nRet);
-        return false;
+        return failOpen();
     }
     nRet = MV_CC_GetIntValue(deviceHandle_, "Height", &stHeight);
     if (MV_OK != nRet)
     {
         printf("Get Height fail! nRet [0x%x]\n", nRet);
-        return false;
+        return failOpen();
     }
     printf("Image Real Width = %d, Height = %d.\n", stWidth.nCurValue, stHeight.nCurValue);
+    const uint64_t expectedPayload = uint64_t(stWidth.nCurValue) * stHeight.nCurValue * 2;
+    if (!expectedPayload || stWidth.nCurValue % 2 || expectedPayload != nPayloadSize_ ||
+        expectedPayload > uint64_t(std::numeric_limits<int>::max())) {
+        printf("Unsupported YUYV frame size/payload\n");
+        return failOpen();
+    }
 
     /* 初始化图像信息结构体 */
     memset(&stImageInfo_, 0, sizeof(MV_FRAME_OUT_INFO_EX));
     // 默认置零
-    pData_ = std::make_unique<uint8_t[]>(nPayloadSize_); 
-    if (nullptr == pData_) {
-        printf("Allocate memory failed.\n");
-        return false;
+    if (!openGrabCallback_) {
+        try {
+            pData_ = std::make_unique<uint8_t[]>(nPayloadSize_);
+        } catch (const std::bad_alloc&) {
+            printf("Allocate memory failed.\n");
+            return failOpen();
+        }
     }
 
     // 注册图像回调函数和预分配DMA内存池（仅回调模式）
     if(openGrabCallback_){
-        if(!sourcePool.alloc_pool(4, stWidth.nCurValue, stHeight.nCurValue, BufferFormat::YUV422)) return false;
-        if(!yoloPool.alloc_pool(4, 640, 640, BufferFormat::RGB888)) return false;
+        if(!sourcePool.alloc_pool(4, stWidth.nCurValue, stHeight.nCurValue, BufferFormat::YUV422)) return failOpen();
+        if(!yoloPool.alloc_pool(4, 640, 640, BufferFormat::RGB888)) return failOpen();
 
         // 注意: RGA线程在 start_grabbing() 中启动, 此处仅注册回调
         nRet = MV_CC_RegisterImageCallBackEx2(deviceHandle_, HikCamera::image_callback_ex2, this, true);
         if(MV_OK != nRet) {
             printf("Register image callback failed! nRet [0x%x]\n", nRet);
-            sourcePool.destroy_pool();
-            yoloPool.destroy_pool();
-            MV_CC_CloseDevice(deviceHandle_);
-            return false;
+            return failOpen();
         }
     }
 
@@ -259,6 +311,7 @@ bool HikCamera::Camera_Open()
 //函数用于从RGA转换队列中获取最新的RGB888图像帧，适用于回调模式
 bool HikCamera::get_converted_frame(cv::Mat& rgbImage, unsigned int timeoutMs)
 {
+    (void)timeoutMs;
     if (cameraStatus_ != CameraStatus::OPENED) {
         return false;
     }
@@ -283,13 +336,24 @@ bool HikCamera::get_converted_frame(cv::Mat& rgbImage, unsigned int timeoutMs)
     }
 
     // 将 DMA 缓冲区的 RGB 数据深拷贝到输出 Mat
-    cv::Mat dmaMat(latest->height, latest->width, CV_8UC3, latest->virtAddr);
-    dmaMat.copyTo(rgbImage);
+    if (dma_sync_device_to_cpu(latest->dmaFd) != 0) {
+        yoloPool.release_buffer(latest);
+        return false;
+    }
+    try {
+        cv::Mat dmaMat(latest->height, latest->width, CV_8UC3, latest->virtAddr);
+        dmaMat.copyTo(rgbImage);
+    } catch (...) {
+        dma_sync_cpu_to_device(latest->dmaFd);
+        yoloPool.release_buffer(latest);
+        return false;
+    }
+    const int syncResult = dma_sync_cpu_to_device(latest->dmaFd);
 
     // 释放 DMA 缓冲区回内存池
     yoloPool.release_buffer(latest);
 
-    return true;
+    return syncResult == 0;
 }
 
 //图像获取函数，适用于同步获取图像的场景（不使用回调模式时调用）
@@ -297,7 +361,7 @@ bool HikCamera::Image_Get(cv::Mat& img, unsigned int nMsec)
 {
     int nRet;
 
-    if (cameraStatus_ != CameraStatus::OPENED) {
+    if (cameraStatus_ != CameraStatus::OPENED || openGrabCallback_ || !grabbing_) {
         printf("Camera needs to been opened.\n");
         return false;
     }
@@ -310,6 +374,12 @@ bool HikCamera::Image_Get(cv::Mat& img, unsigned int nMsec)
     }
     printf("Get One Frame: Width[%d], Height[%d], FrameNum[%d]\n",
     stImageInfo_.nWidth, stImageInfo_.nHeight, stImageInfo_.nFrameNum);
+    if (stImageInfo_.enPixelType != PixelType_Gvsp_YUV422_YUYV_Packed ||
+        stImageInfo_.nFrameLen != nPayloadSize_ ||
+        uint64_t(stImageInfo_.nWidth) * stImageInfo_.nHeight * 2 != nPayloadSize_) {
+        printf("Unexpected synchronous camera frame format or size\n");
+        return false;
+    }
 
     /* 格式转换 */
     return convert_to_mat(stImageInfo_, pData_, img);
@@ -361,12 +431,7 @@ bool HikCamera::Camera_Close()
         return false;
     }
 
-    // 停止取流（可能已被 stop_grabbing 停止，忽略重複停止的错误）
-    nRet = MV_CC_StopGrabbing(deviceHandle_);
-    if (MV_OK != nRet)
-    {
-        printf("[Camera_Close] MV_CC_StopGrabbing: nRet [0x%x] (may be already stopped)\n", nRet);
-    }
+    stop_grabbing();
 
     // 关闭设备
     nRet = MV_CC_CloseDevice(deviceHandle_);
@@ -377,25 +442,10 @@ bool HikCamera::Camera_Close()
     }
 
     if(openGrabCallback_){
-        stop_rga_thread(); //停止RGA线程（如果已停止则无操作）
-        /* 清空RGA任务队列 */
-        {
-            std::lock_guard<std::mutex> lock(queueMutex_);
-            while (!rgaTaskQueue_.empty())
-            {
-                rgaTaskQueue_.pop();
-            }
-        }
-
-        /* 清空YOLO输出队列，将DMA Buffer归还内存池 */
-        DmaBuffer_t* pendingBuf = nullptr;
-        while (yoloTaskQueue.try_pop(pendingBuf)) {
-            if (pendingBuf) yoloPool.release_buffer(pendingBuf);
-        }
-
         sourcePool.destroy_pool(); //销毁源图像内存池
         yoloPool.destroy_pool(); //销毁YOLO内存池
     }
+    pData_.reset();
 
     cameraStatus_ = CameraStatus::CLOSED;   //强制设置相机状态为已关闭
     return true;
@@ -412,10 +462,13 @@ bool HikCamera::start_grabbing()
         printf("[start_grabbing] Camera not opened.\n");
         return false;
     }
+    if (grabbing_)
+        return true;
 
     // 启动RGA线程（如果未运行）
     if (openGrabCallback_ && !isRunning_) {
-        start_rga_thread();
+        if (!start_rga_thread())
+            return false;
     }
 
     // 开始取流
@@ -428,6 +481,7 @@ bool HikCamera::start_grabbing()
         return false;
     }
 
+    grabbing_ = true;
     printf("[start_grabbing] Grabbing started.\n");
     return true;
 }
@@ -439,9 +493,11 @@ void HikCamera::stop_grabbing()
     }
 
     // 1. 停止取流（阻止新回调触发）
-    int nRet = MV_CC_StopGrabbing(deviceHandle_);
-    if (MV_OK != nRet) {
-        printf("[stop_grabbing] MV_CC_StopGrabbing fail! nRet [0x%x]\n", nRet);
+    if (grabbing_) {
+        int nRet = MV_CC_StopGrabbing(deviceHandle_);
+        if (MV_OK != nRet)
+            printf("[stop_grabbing] MV_CC_StopGrabbing fail! nRet [0x%x]\n", nRet);
+        grabbing_ = false;
     }
 
     // 2. 停止RGA线程（会处理完rgaTaskQueue_中剩余项并释放source buffer）
@@ -470,8 +526,16 @@ bool HikCamera::start_rga_thread()
         return true;
     }
 
-    isRunning_ = true;
-    rgaThread_ = std::thread(&HikCamera::rga_dispatch_thread_func, this);
+    {
+        std::lock_guard<std::mutex> lock(queueMutex_);
+        isRunning_ = true;
+    }
+    try {
+        rgaThread_ = std::thread(&HikCamera::rga_dispatch_thread_func, this);
+    } catch (...) {
+        isRunning_ = false;
+        return false;
+    }
     printf("RGA thread started.\n");
     fflush(stdout); // 确保立即刷新到终端
     return true;
@@ -479,29 +543,32 @@ bool HikCamera::start_rga_thread()
 
 void HikCamera::stop_rga_thread()
 {
-    if (!isRunning_) {
-        printf("RGA thread is not running.\n");
-        return;
+    {
+        std::lock_guard<std::mutex> lock(queueMutex_);
+        isRunning_ = false;
     }
-
-    isRunning_ = false;
     queueCv_.notify_all(); //通知RGA线程退出等待状态，尽快响应停止请求
 
     if (rgaThread_.joinable()) {
         rgaThread_.join();
         printf("RGA thread stopped.\n");
     }
+    std::lock_guard<std::mutex> lock(queueMutex_);
+    while (!rgaTaskQueue_.empty()) {
+        sourcePool.release_buffer(rgaTaskQueue_.front());
+        rgaTaskQueue_.pop();
+    }
 }
 
 //RGA线程函数体，持续监听RGA任务队列，执行图像格式转换，并将转换后的图像放入YOLO任务队列供引擎使用
 void HikCamera::rga_dispatch_thread_func()
 {
-    while(isRunning_){
+    while (true) {
         DmaBuffer_t* srcBuffer = nullptr; //从RGA任务队列中获取一块待转换的源DMA Buffer，注意这里的等待机制是条件变量，只有当队列非空或者接收到停止信号时才会被唤醒，避免了无谓的CPU占用和忙等待
         {
             std::unique_lock<std::mutex> lock(queueMutex_);
             queueCv_.wait(lock, [this](){ return !rgaTaskQueue_.empty() || !isRunning_; });//rgaTaskQueue_非空或者RGA线程停止标志被置位时唤醒线程继续执行
-            if (!isRunning_ && rgaTaskQueue_.empty()) break; //如果线程被要求停止且队列已经空了，直接退出线程循环
+            if (!isRunning_) break;
             srcBuffer = rgaTaskQueue_.front();
             rgaTaskQueue_.pop();
         }
@@ -513,14 +580,19 @@ void HikCamera::rga_dispatch_thread_func()
                 //  调用RGA硬件加速的函数将YUYV格式的源图像转换为RGB888格式的目标图像，转换后的数据直接存储在dstBuffer指向的内存中，避免了额外的内存拷贝，提高效率
                 bool rgaSuccess = rga_YUV422_to_RGB888(srcBuffer, dstBuffer);
                 if (rgaSuccess) {
-                    printf("[RGA] Hardware conversion OK -> push to yoloTaskQueue\n");
-                    fflush(stdout);
+                    ++hardwareConverted_;
                     yoloTaskQueue.push(dstBuffer); //将转换后的RGB图像放入YOLO任务队列，等待引擎推理
                 } else {
                     printf("[RGA] Hardware conversion FAILED, trying CPU fallback...\n");
                     fflush(stdout);
                     // CPU fallback: SDK软件YUYV→RGB + OpenCV letterbox缩放
+                    bool sourceCpu = false;
+                    bool targetCpu = false;
                     try {
+                        sourceCpu = dma_sync_device_to_cpu(srcBuffer->dmaFd) == 0;
+                        targetCpu = dma_sync_device_to_cpu(dstBuffer->dmaFd) == 0;
+                        if (!sourceCpu || !targetCpu)
+                            throw std::runtime_error("DMA CPU sync failed");
                         int fullRgbSize = srcBuffer->width * srcBuffer->height * 3;
                         std::vector<uint8_t> fullRgb(fullRgbSize);
 
@@ -543,34 +615,43 @@ void HikCamera::rga_dispatch_thread_func()
 
                             float scale = std::min((float)dstBuffer->width / srcBuffer->width,
                                                     (float)dstBuffer->height / srcBuffer->height);
-                            int new_w = srcBuffer->width * scale;
-                            int new_h = srcBuffer->height * scale;
-                            int offset_x = (dstBuffer->width - new_w) / 2;
-                            int offset_y = (dstBuffer->height - new_h) / 2;
+                            int new_w = static_cast<int>(srcBuffer->width * scale) & ~3;
+                            int new_h = static_cast<int>(srcBuffer->height * scale) & ~1;
+                            int offset_x = ((dstBuffer->width - new_w) / 2) & ~1;
+                            int offset_y = ((dstBuffer->height - new_h) / 2) & ~1;
 
                             cv::Mat resized;
                             cv::resize(fullRgbMat, resized, cv::Size(new_w, new_h));
                             resized.copyTo(dstMat(cv::Rect(offset_x, offset_y, new_w, new_h)));
 
-                            printf("[CPU Fallback] SDK conversion succeeded.\n");
-                            fflush(stdout);
+                            int srcSync = dma_sync_cpu_to_device(srcBuffer->dmaFd);
+                            int dstSync = dma_sync_cpu_to_device(dstBuffer->dmaFd);
+                            sourceCpu = targetCpu = false;
+                            if (srcSync || dstSync)
+                                throw std::runtime_error("DMA sync END failed");
+                            ++cpuConverted_;
                             yoloTaskQueue.push(dstBuffer);
                         } else {
                             printf("[CPU Fallback] SDK conversion failed! nRet [0x%x]\n", nRet);
-                            fflush(stdout);
+                            if (sourceCpu) dma_sync_cpu_to_device(srcBuffer->dmaFd);
+                            if (targetCpu) dma_sync_cpu_to_device(dstBuffer->dmaFd);
+                            ++conversionFailed_;
                             yoloPool.release_buffer(dstBuffer);
                         }
                     } catch (const std::exception& e) {
                         printf("CPU fallback exception: %s\n", e.what());
+                        if (sourceCpu) dma_sync_cpu_to_device(srcBuffer->dmaFd);
+                        if (targetCpu) dma_sync_cpu_to_device(dstBuffer->dmaFd);
+                        ++conversionFailed_;
                         yoloPool.release_buffer(dstBuffer);
                     }
                 }
                 auto end_time = std::chrono::high_resolution_clock::now();
                 auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time);
-                printf("RGA conversion time: %llums\n", duration.count());
+                if (duration.count() > 100)
+                    printf("Slow conversion: %lldms\n", static_cast<long long>(duration.count()));
             } else {
-                printf("[RGA] No available buffer in YOLO pool, dropping current frame.\n");
-                fflush(stdout);
+                ++dropped_;
             }
             sourcePool.release_buffer(srcBuffer); //释放源DMA Buffer回内存池，避免内存泄漏
         }
@@ -597,14 +678,18 @@ bool HikCamera::rga_YUV422_to_RGB888(DmaBuffer_t* srcBuf, DmaBuffer_t* dstBuf)
     int dstFmt = RK_FORMAT_RGB_888;
 
     /* 1. DMA Fd RGA Handle */
-    im_handle_param_t in_param = { srcBuf->width, srcBuf->height, srcFmt };
+    im_handle_param_t in_param = { static_cast<uint32_t>(srcBuf->width),
+                                   static_cast<uint32_t>(srcBuf->height),
+                                   static_cast<uint32_t>(srcFmt) };
     rga_handle_src = importbuffer_fd(srcBuf->dmaFd, &in_param);
     if (rga_handle_src <= 0) {
         std::cerr << "[RGA Error] Failed to import src fd!" << std::endl;
         return false;
     }
 
-    im_handle_param_t dst_param = { dstBuf->width, dstBuf->height, dstFmt };
+    im_handle_param_t dst_param = { static_cast<uint32_t>(dstBuf->width),
+                                    static_cast<uint32_t>(dstBuf->height),
+                                    static_cast<uint32_t>(dstFmt) };
     rga_handle_dst = importbuffer_fd(dstBuf->dmaFd, &dst_param);
     if (rga_handle_dst <= 0) {
         std::cerr << "[RGA Error] Failed to import dst fd!" << std::endl;
@@ -622,10 +707,10 @@ bool HikCamera::rga_YUV422_to_RGB888(DmaBuffer_t* srcBuf, DmaBuffer_t* dstBuf)
     /* 3. 计算 Letterbox (等比例缩放) 参数 */
     float scale = std::min((float)dstBuf->width / srcBuf->width, 
                             (float)dstBuf->height / srcBuf->height);
-    int scaled_w = srcBuf->width * scale;
-    int scaled_h = srcBuf->height * scale;
-    int offset_x = (dstBuf->width - scaled_w) / 2;
-    int offset_y = (dstBuf->height - scaled_h) / 2;
+    int scaled_w = static_cast<int>(srcBuf->width * scale) & ~3;
+    int scaled_h = static_cast<int>(srcBuf->height * scale) & ~1;
+    int offset_x = ((dstBuf->width - scaled_w) / 2) & ~1;
+    int offset_y = ((dstBuf->height - scaled_h) / 2) & ~1;
 
     im_rect srect = {0, 0, srcBuf->width, srcBuf->height};
     im_rect drect = {offset_x, offset_y, scaled_w, scaled_h};
@@ -633,16 +718,19 @@ bool HikCamera::rga_YUV422_to_RGB888(DmaBuffer_t* srcBuf, DmaBuffer_t* dstBuf)
     /* 4. 背景填充 (Padding) */
     if (scaled_w != dstBuf->width || scaled_h != dstBuf->height) {
         im_rect dst_whole_rect = {0, 0, dstBuf->width, dstBuf->height};
-        ret_rga = imfill(rga_buf_dst, dst_whole_rect, 0xFF727272); 
-        if (ret_rga <= 0 && dstBuf->virtAddr != nullptr)
-            memset(dstBuf->virtAddr, 114, dstBuf->bufferSize);
+        ret_rga = imfill(rga_buf_dst, dst_whole_rect, 0x72727272);
+        if (ret_rga <= 0) {
+            releasebuffer_handle(rga_handle_src);
+            releasebuffer_handle(rga_handle_dst);
+            return false;
+        }
     }
 
     /* 5. RGA 终极处理：瞬间完成 格式转换 + 等比例缩放 + 偏移写入 */
     rga_buffer_t pat; memset(&pat, 0, sizeof(rga_buffer_t));
     im_rect prect; memset(&prect, 0, sizeof(im_rect));
     
-    ret_rga = improcess(rga_buf_src, rga_buf_dst, pat, srect, drect, prect, 0);
+    ret_rga = improcess(rga_buf_src, rga_buf_dst, pat, srect, drect, prect, IM_SYNC);
     if (ret_rga <= 0) {
         std::cerr << "[RGA Error] improcess failed: " << imStrError((IM_STATUS)ret_rga) << std::endl;
         ret = false;
@@ -657,21 +745,48 @@ bool HikCamera::rga_YUV422_to_RGB888(DmaBuffer_t* srcBuf, DmaBuffer_t* dstBuf)
 
 void __stdcall HikCamera::image_callback_ex2(MV_FRAME_OUT* pstFrame, void *pUser, bool bAutoFree) 
 {
-    HikCamera* pThis = static_cast<HikCamera*>(pUser); 
-
-    DmaBuffer_t* buffer = pThis->sourcePool.get_buffer();
-    if (buffer == nullptr) return;
-
-    auto start_time = std::chrono::high_resolution_clock::now();
-    memcpy(buffer->virtAddr, pstFrame->pBufAddr, pstFrame->stFrameInfo.nFrameLen);
-    auto end_time = std::chrono::high_resolution_clock::now();
-    auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time);
-    std::cout << "[time]: Data copy time: " << duration.count() << "ms." << std::endl;
-    std::cout << std::flush; // 确保回调输出立即刷新
-
-    {
-        std::lock_guard<std::mutex> lock(pThis->queueMutex_);
-        pThis->rgaTaskQueue_.push(buffer);
+    (void)bAutoFree;
+    HikCamera* camera = static_cast<HikCamera*>(pUser);
+    if (!camera || !camera->isRunning_)
+        return;
+    ++camera->received_;
+    if (!pstFrame || !pstFrame->pBufAddr ||
+        pstFrame->stFrameInfo.enPixelType != PixelType_Gvsp_YUV422_YUYV_Packed) {
+        ++camera->invalid_;
+        return;
     }
-    pThis->queueCv_.notify_one(); 
+    DmaBuffer_t* buffer = camera->sourcePool.get_buffer();
+    if (!buffer) {
+        ++camera->dropped_;
+        return;
+    }
+    const auto& info = pstFrame->stFrameInfo;
+    if (info.nWidth != buffer->width || info.nHeight != buffer->height ||
+        info.nFrameLen != static_cast<unsigned int>(buffer->bufferSize) ||
+        dma_sync_device_to_cpu(buffer->dmaFd) != 0) {
+        ++camera->invalid_;
+        camera->sourcePool.release_buffer(buffer);
+        return;
+    }
+    memcpy(buffer->virtAddr, pstFrame->pBufAddr, buffer->bufferSize);
+    if (dma_sync_cpu_to_device(buffer->dmaFd) != 0) {
+        ++camera->invalid_;
+        camera->sourcePool.release_buffer(buffer);
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(camera->queueMutex_);
+        if (!camera->isRunning_) {
+            camera->sourcePool.release_buffer(buffer);
+            return;
+        }
+        camera->rgaTaskQueue_.push(buffer);
+    }
+    camera->queueCv_.notify_one();
+}
+
+HikCameraStats HikCamera::stats() const
+{
+    return {received_.load(), invalid_.load(), dropped_.load(),
+            hardwareConverted_.load(), cpuConverted_.load(), conversionFailed_.load()};
 }

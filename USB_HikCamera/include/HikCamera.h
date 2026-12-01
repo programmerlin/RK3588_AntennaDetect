@@ -8,6 +8,7 @@
 #include <queue>
 #include <atomic>
 #include <mutex>
+#include <cstdint>
 
 #include <opencv2/core.hpp>
 #include <opencv2/videoio.hpp>
@@ -15,8 +16,8 @@
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/opencv.hpp>
 
-#include "../3rdparty/libhikvision/include/MvCameraControl.h"
-#include "../dma_buffer_pool/include/dma_buffer_pool.h"
+#include <MvCameraControl.h>
+#include "dma_buffer_pool.h"
 #include "ThreadSafeQueue.h"
 
 /**
@@ -27,6 +28,15 @@ enum class CameraStatus {
     INITED,            ///< 已初始化
     OPENED,            ///< 已打开并开始读取
     CLOSED             ///< 已关闭
+};
+
+struct HikCameraStats {
+    uint64_t received;
+    uint64_t invalid;
+    uint64_t dropped;
+    uint64_t hardwareConverted;
+    uint64_t cpuConverted;
+    uint64_t conversionFailed;
 };
 
 class HikCamera
@@ -118,6 +128,8 @@ public:
      */
     void stop_grabbing();
 
+    HikCameraStats stats() const;
+
     /* --- 引擎使用的内存资源 --- */
     // 留给外部业务（如 AntennaVisioner）直接进行处理的接口
     ThreadSafeQueue<DmaBuffer_t*> yoloTaskQueue; ///< 引擎生成的 YOLO 任务队列 (封装 RGB 图像)
@@ -154,6 +166,14 @@ private:
     MV_FRAME_OUT_INFO_EX stImageInfo_;        ///< 图像输出信息结构体
     CameraStatus cameraStatus_;               ///< 当前相机状态
     bool openGrabCallback_;                   ///< 是否启用了回调模式标记
+    bool sdkAcquired_ = false;
+    bool grabbing_ = false;
+    std::atomic<uint64_t> received_{0};
+    std::atomic<uint64_t> invalid_{0};
+    std::atomic<uint64_t> dropped_{0};
+    std::atomic<uint64_t> hardwareConverted_{0};
+    std::atomic<uint64_t> cpuConverted_{0};
+    std::atomic<uint64_t> conversionFailed_{0};
 
     std::queue<DmaBuffer_t*> rgaTaskQueue_;   ///< RGA 线程的内部输入队列
     std::mutex queueMutex_;                   ///< 队列读写互斥锁
