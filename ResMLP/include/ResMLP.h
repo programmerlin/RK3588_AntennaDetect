@@ -86,6 +86,10 @@ class ResMLP {
 public:
     ResMLP();
     ~ResMLP();
+    ResMLP(const ResMLP&) = delete;
+    ResMLP& operator=(const ResMLP&) = delete;
+    ResMLP(ResMLP&&) = delete;
+    ResMLP& operator=(ResMLP&&) = delete;
 
     /// 从自定义二进制权重文件加载 (由 export_weights.py 生成)
     bool load(const std::string& weightPath);

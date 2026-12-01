@@ -1,5 +1,10 @@
 #include "../include/ResMLP.h"
 
+#include <algorithm>
+#include <cstdio>
+#include <limits>
+#include <new>
+
 namespace resmlp {
 
 // ============================================================
@@ -194,20 +199,10 @@ std::vector<float> ResMLP::phasesToVoltages(
 //  权重加载
 // ============================================================
 
-static const char* PARAM_NAMES[][2] = {
-    // layers.X.block.Y.xxx
-    {"layers.0.block.0.weight", "layers.0.block.0.bias"},
-    {"layers.0.block.1.weight", "layers.0.block.1.bias"},
-    {"", ""}, // running_mean/var loaded differently
-    {"layers.0.block.3.weight", "layers.0.block.3.bias"},
-    {"layers.0.block.4.weight", "layers.0.block.4.bias"},
-    {"layers.0.shortcut.weight", "layers.0.shortcut.bias"},
-    // ... done by index in load()
-    {nullptr, nullptr}
-};
-
-bool ResMLP::load(const std::string& weightPath) {
+bool ResMLP::load(const std::string& weightPath) try {
     freeAll();
+    static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559,
+                  "ResMLP requires IEEE 754 float32 weights");
 
     std::ifstream f(weightPath, std::ios::binary);
     if (!f.is_open()) {
@@ -216,29 +211,39 @@ bool ResMLP::load(const std::string& weightPath) {
     }
 
     uint32_t magic = 0;
-    f.read((char*)&magic, 4);
-    if (magic != 0x504D4C52) {
+    if (!f.read(reinterpret_cast<char*>(&magic), sizeof(magic)) || magic != 0x504D4C52) {
         std::cerr << "[ResMLP] 无效的 magic: 0x" << std::hex << magic << std::endl;
         return false;
     }
 
     uint32_t numT = 0;
-    f.read((char*)&numT, 4);
+    constexpr uint32_t expectedTensors = NUM_BLOCKS * 12 + 4 + 2;
+    if (!f.read(reinterpret_cast<char*>(&numT), sizeof(numT)) || numT != expectedTensors) {
+        std::cerr << "[ResMLP] Invalid tensor count" << std::endl;
+        return false;
+    }
 
     // 读取所有 tensor 到 map
     std::map<std::string, std::vector<float>> tensors;
     for (uint32_t i = 0; i < numT; i++) {
         uint32_t nlen = 0;
-        f.read((char*)&nlen, 4);
-        if (nlen > 256) { f.close(); return false; }
+        if (!f.read(reinterpret_cast<char*>(&nlen), sizeof(nlen)) || !nlen || nlen > 256)
+            return false;
         std::string name(nlen, '\0');
-        f.read(&name[0], nlen);
+        if (!f.read(&name[0], nlen))
+            return false;
         uint32_t dlen = 0;
-        f.read((char*)&dlen, 4);
+        if (!f.read(reinterpret_cast<char*>(&dlen), sizeof(dlen)) || !dlen ||
+            dlen > static_cast<uint32_t>(MAX_HIDDEN * MAX_HIDDEN))
+            return false;
         std::vector<float> data(dlen);
-        if (dlen > 0) f.read((char*)data.data(), dlen * 4);
-        tensors[name] = std::move(data);
+        if (!f.read(reinterpret_cast<char*>(data.data()), dlen * sizeof(float)) ||
+            !std::all_of(data.begin(), data.end(), [](float v) { return std::isfinite(v); }) ||
+            !tensors.emplace(name, std::move(data)).second)
+            return false;
     }
+    if (f.peek() != std::char_traits<char>::eof() || f.bad())
+        return false;
     f.close();
 
     // 辅助: 获取 tensor
@@ -257,6 +262,14 @@ bool ResMLP::load(const std::string& weightPath) {
             return nullptr;
         }
         return p;
+    };
+
+    auto copyTensor = [&](const std::string& name, int count, float*& dest) {
+        auto* tensor = check(name, count);
+        if (!tensor || !(dest = allocF(count)))
+            return false;
+        std::memcpy(dest, tensor->data(), count * sizeof(float));
+        return true;
     };
 
     // ====== BasicBlock 配置: {name_idx, in_dim, out_dim} ======
@@ -284,67 +297,54 @@ bool ResMLP::load(const std::string& weightPath) {
             return std::string(prefix) + suffix;
         };
 
-        // block.0: Linear
-        {   auto* p = check(fmt(".block.0.weight"), outD * inD); if (!p) return false;
-            blk.w1 = allocF(outD * inD); std::memcpy(blk.w1, p->data(), outD * inD * 4); }
-        {   auto* p = check(fmt(".block.0.bias"), outD); if (!p) return false;
-            blk.b1 = allocF(outD); std::memcpy(blk.b1, p->data(), outD * 4); }
+        if (!copyTensor(fmt(".block.0.weight"), outD * inD, blk.w1) ||
+            !copyTensor(fmt(".block.0.bias"), outD, blk.b1) ||
+            !copyTensor(fmt(".block.1.weight"), outD, blk.bn1_g) ||
+            !copyTensor(fmt(".block.1.bias"), outD, blk.bn1_b) ||
+            !copyTensor(fmt(".block.1.running_mean"), outD, blk.bn1_m) ||
+            !copyTensor(fmt(".block.1.running_var"), outD, blk.bn1_v) ||
+            !copyTensor(fmt(".block.3.weight"), outD * outD, blk.w2) ||
+            !copyTensor(fmt(".block.3.bias"), outD, blk.b2) ||
+            !copyTensor(fmt(".block.4.weight"), outD, blk.bn2_g) ||
+            !copyTensor(fmt(".block.4.bias"), outD, blk.bn2_b) ||
+            !copyTensor(fmt(".block.4.running_mean"), outD, blk.bn2_m) ||
+            !copyTensor(fmt(".block.4.running_var"), outD, blk.bn2_v)) {
+            freeAll();
+            return false;
+        }
 
-        // block.1: BN
-        {   auto* p = check(fmt(".block.1.weight"), outD); if (!p) return false;
-            blk.bn1_g = allocF(outD); std::memcpy(blk.bn1_g, p->data(), outD * 4); }
-        {   auto* p = check(fmt(".block.1.bias"), outD); if (!p) return false;
-            blk.bn1_b = allocF(outD); std::memcpy(blk.bn1_b, p->data(), outD * 4); }
-        {   auto* p = check(fmt(".block.1.running_mean"), outD); if (!p) return false;
-            blk.bn1_m = allocF(outD); std::memcpy(blk.bn1_m, p->data(), outD * 4); }
-        {   auto* p = check(fmt(".block.1.running_var"), outD); if (!p) return false;
-            blk.bn1_v = allocF(outD); std::memcpy(blk.bn1_v, p->data(), outD * 4); }
-
-        // block.3: Linear(out→out) — ALL blocks have shortcut, so ALL have block.3 Linear(out→out)
-        {   auto* p = check(fmt(".block.3.weight"), outD * outD); if (!p) return false;
-            blk.w2 = allocF(outD * outD); std::memcpy(blk.w2, p->data(), outD * outD * 4); }
-        {   auto* p = check(fmt(".block.3.bias"), outD); if (!p) return false;
-            blk.b2 = allocF(outD); std::memcpy(blk.b2, p->data(), outD * 4); }
-
-        // block.4: BN
-        {   auto* p = check(fmt(".block.4.weight"), outD); if (!p) return false;
-            blk.bn2_g = allocF(outD); std::memcpy(blk.bn2_g, p->data(), outD * 4); }
-        {   auto* p = check(fmt(".block.4.bias"), outD); if (!p) return false;
-            blk.bn2_b = allocF(outD); std::memcpy(blk.bn2_b, p->data(), outD * 4); }
-        {   auto* p = check(fmt(".block.4.running_mean"), outD); if (!p) return false;
-            blk.bn2_m = allocF(outD); std::memcpy(blk.bn2_m, p->data(), outD * 4); }
-        {   auto* p = check(fmt(".block.4.running_var"), outD); if (!p) return false;
-            blk.bn2_v = allocF(outD); std::memcpy(blk.bn2_v, p->data(), outD * 4); }
-
-        // shortcut
-        std::string sk_w = fmt(".shortcut.weight");
-        auto* skp = T(sk_w);
-        if (skp && (int)skp->size() == outD * inD) {
-            blk.has_shortcut = true;
-            blk.sw = allocF(outD * inD); std::memcpy(blk.sw, skp->data(), outD * inD * 4);
-            auto* skb = check(fmt(".shortcut.bias"), outD); if (!skb) return false;
-            blk.sb = allocF(outD); std::memcpy(blk.sb, skb->data(), outD * 4);
-        } else {
-            // Identity shortcut
-            blk.has_shortcut = false;
+        blk.has_shortcut = (bi == 2 || bi == 3);
+        if (blk.has_shortcut &&
+            (!copyTensor(fmt(".shortcut.weight"), outD * inD, blk.sw) ||
+             !copyTensor(fmt(".shortcut.bias"), outD, blk.sb))) {
+            freeAll();
+            return false;
         }
     }
 
     // Final Linear: layers.7 (32→8)
-    {   auto* p = check("layers.7.weight", 8 * 32); if (!p) return false;
-        final_w_ = allocF(8 * 32); std::memcpy(final_w_, p->data(), 8 * 32 * 4); }
-    {   auto* p = check("layers.7.bias", 8); if (!p) return false;
-        final_b_ = allocF(8); std::memcpy(final_b_, p->data(), 8 * 4); }
+    if (!copyTensor("layers.7.weight", 8 * 32, final_w_) ||
+        !copyTensor("layers.7.bias", 8, final_b_)) {
+        freeAll();
+        return false;
+    }
 
     // 分配工作缓冲区 (最大 256)
     buf_in_   = allocF(MAX_HIDDEN);
     buf_out_  = allocF(MAX_HIDDEN);
     buf_skip_ = allocF(MAX_HIDDEN);
     buf_final_ = allocF(8);
+    if (!buf_in_ || !buf_out_ || !buf_skip_ || !buf_final_) {
+        freeAll();
+        return false;
+    }
 
     loaded_ = true;
     std::cout << "[ResMLP] 加载成功: " << NUM_BLOCKS << " blocks, final Linear(32→8)" << std::endl;
     return true;
+} catch (const std::bad_alloc&) {
+    freeAll();
+    return false;
 }
 
 // ============================================================
