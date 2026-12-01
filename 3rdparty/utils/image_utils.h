@@ -12,10 +12,10 @@ extern "C" {
  * 
  */
 typedef struct {
-    int x_pad;  //x·½ÏòÌî³äµÄºÚÉ«/»ÒÉ«ÏñËØ¿í¶È
-    int y_pad;  //y·½ÏòÌî³äµÄºÚÉ«/»ÒÉ«ÏñËØ¿í¶È
-    float scale;    //Ëõ·ÅÒò×Ó
-} letterbox_t;  //ÓÃÀ´½øĞĞÍ¼Ïñ»¹Ô­Ê±µÄ¼¸¸öÔªËØ
+    int x_pad;  //xæ–¹å‘å¡«å……çš„é»‘è‰²/ç°è‰²åƒç´ å®½åº¦
+    int y_pad;  //yæ–¹å‘å¡«å……çš„é»‘è‰²/ç°è‰²åƒç´ å®½åº¦
+    float scale;    //ç¼©æ”¾å› å­
+} letterbox_t;  //ç”¨æ¥è¿›è¡Œå›¾åƒè¿˜åŸæ—¶çš„å‡ ä¸ªå…ƒç´ 
 
 /**
  * @brief Read image file (support png/jpeg/bmp)
@@ -47,6 +47,8 @@ int write_image(const char* path, const image_buffer_t* image);
  */
 int convert_image(image_buffer_t* src_image, image_buffer_t* dst_image, image_rect_t* src_box, image_rect_t* dst_box, char color);
 
+int convert_image_rga(image_buffer_t* src_image, image_buffer_t* dst_image, image_rect_t* src_box, image_rect_t* dst_box, char color);
+
 /**
  * @brief Convert image with letterbox
  * 
@@ -64,7 +66,7 @@ int convert_image_with_letterbox(image_buffer_t* src_image, image_buffer_t* dst_
  * @param image [in] Image
  * @return int image size
  */
-int get_image_size(image_buffer_t* image);
+int get_image_size(const image_buffer_t* image);
 
 #ifdef __cplusplus
 }  // extern "C"

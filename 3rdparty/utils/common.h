@@ -11,7 +11,8 @@ typedef enum {
     IMAGE_FORMAT_RGBA8888,
     IMAGE_FORMAT_YUV420SP_NV21,
     IMAGE_FORMAT_YUV420SP_NV12,
-} image_format_t;   //Êı¾İ¸ñÊ½
+    IMAGE_FORMAT_YUYV422,
+} image_format_t;   //æ•°æ®æ ¼å¼
 
 /**
  * @brief Image buffer
@@ -37,7 +38,7 @@ typedef struct {
     int top;
     int right;
     int bottom;
-} image_rect_t; //Í¼Æ¬Óë¾ØĞÎ¿òËÄ¸ö±ß½çµÄ¾àÀëÖµ
+} image_rect_t; //å›¾ç‰‡ä¸çŸ©å½¢æ¡†å››ä¸ªè¾¹ç•Œçš„è·ç¦»å€¼
 
 /**
  * @brief Image obb rectangle

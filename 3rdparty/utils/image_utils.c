@@ -3,6 +3,8 @@
 #include <dirent.h>
 #include <math.h>
 #include <sys/time.h>
+#include <limits.h>
+#include <stdint.h>
 
 #include "im2d.h"
 #include "drmrga.h"
@@ -389,6 +391,12 @@ static int convert_image_cpu(image_buffer_t *src, image_buffer_t *dst, image_rec
     if (src->format != dst->format) {
         return -1;
     }
+    if ((src->width_stride && src->width_stride != src->width) ||
+        (src->height_stride && src->height_stride != src->height) ||
+        (dst->width_stride && dst->width_stride != dst->width) ||
+        (dst->height_stride && dst->height_stride != dst->height)) {
+        return -1;
+    }
 
     int src_box_x = 0;
     int src_box_y = 0;
@@ -441,6 +449,7 @@ static int convert_image_cpu(image_buffer_t *src, image_buffer_t *dst, image_rec
             dst_box_x, dst_box_y, dst_box_w, dst_box_h);
     } else {
         printf("no support format %d\n", src->format);
+        return -1;
     }
     if (reti != 0) {
         printf("convert_image_cpu fail %d\n", reti);
@@ -461,38 +470,79 @@ static int get_rga_fmt(image_format_t fmt) {
         return RK_FORMAT_YCbCr_420_SP;
     case IMAGE_FORMAT_YUV420SP_NV21:
         return RK_FORMAT_YCrCb_420_SP;
+    case IMAGE_FORMAT_YUYV422:
+        return RK_FORMAT_YUYV_422;
     default:
         return -1;
     }
 }
 
-int get_image_size(image_buffer_t* image)
+int get_image_size(const image_buffer_t* image)
 {
-    if (image == NULL) {
+    if (image == NULL || image->width <= 0 || image->height <= 0) {
         return 0;
     }
+    int width = image->width_stride ? image->width_stride : image->width;
+    int height = image->height_stride ? image->height_stride : image->height;
+    if (width < image->width || height < image->height)
+        return 0;
+    uint64_t pixels = (uint64_t)width * (uint64_t)height;
+    uint64_t bytes;
     switch (image->format)
     {
     case IMAGE_FORMAT_GRAY8:
-        return image->width * image->height;
+        bytes = pixels;
+        break;
     case IMAGE_FORMAT_RGB888:
-        return image->width * image->height * 3;    
+        bytes = pixels * 3;
+        break;
     case IMAGE_FORMAT_RGBA8888:
-        return image->width * image->height * 4;
+        bytes = pixels * 4;
+        break;
+    case IMAGE_FORMAT_YUYV422:
+        if (width % 2 || image->width % 2)
+            return 0;
+        bytes = pixels * 2;
+        break;
     case IMAGE_FORMAT_YUV420SP_NV12:
     case IMAGE_FORMAT_YUV420SP_NV21:
-        return image->width * image->height * 3 / 2;
-    default:
+        if (width % 2 || height % 2 || image->width % 2 || image->height % 2)
+            return 0;
+        bytes = pixels * 3 / 2;
         break;
+    default:
+        return 0;
     }
+    return bytes <= INT_MAX ? (int)bytes : 0;
 }
 
-static int convert_image_rga(image_buffer_t* src_img, image_buffer_t* dst_img, image_rect_t* src_box, image_rect_t* dst_box, char color)
+static int valid_image_rect(const image_buffer_t* image, const image_rect_t* box)
 {
+    return !box || (box->left >= 0 && box->top >= 0 &&
+                    box->right >= box->left && box->bottom >= box->top &&
+                    box->right < image->width && box->bottom < image->height);
+}
+
+static int valid_image_buffers(image_buffer_t* src, image_buffer_t* dst, image_rect_t* src_box, image_rect_t* dst_box)
+{
+    int src_size = get_image_size(src);
+    int dst_size = get_image_size(dst);
+    return src_size > 0 && dst_size > 0 &&
+           (src->virt_addr || src->fd > 0) && (dst->virt_addr || dst->fd > 0) &&
+           (!src->size || src->size >= src_size) && (!dst->size || dst->size >= dst_size) &&
+           valid_image_rect(src, src_box) && valid_image_rect(dst, dst_box);
+}
+
+int convert_image_rga(image_buffer_t* src_img, image_buffer_t* dst_img, image_rect_t* src_box, image_rect_t* dst_box, char color)
+{
+    if (!valid_image_buffers(src_img, dst_img, src_box, dst_box))
+        return -1;
     int ret = 0;
 
     int srcWidth = src_img->width;
     int srcHeight = src_img->height;
+    int srcWidthStride = src_img->width_stride ? src_img->width_stride : srcWidth;
+    int srcHeightStride = src_img->height_stride ? src_img->height_stride : srcHeight;
     void *src = src_img->virt_addr;
     int src_fd = src_img->fd;
     void *src_phy = NULL;
@@ -500,10 +550,14 @@ static int convert_image_rga(image_buffer_t* src_img, image_buffer_t* dst_img, i
 
     int dstWidth = dst_img->width;
     int dstHeight = dst_img->height;
+    int dstWidthStride = dst_img->width_stride ? dst_img->width_stride : dstWidth;
+    int dstHeightStride = dst_img->height_stride ? dst_img->height_stride : dstHeight;
     void *dst = dst_img->virt_addr;
     int dst_fd = dst_img->fd;
     void *dst_phy = NULL;
     int dstFmt = get_rga_fmt(dst_img->format);
+    if (srcFmt < 0 || dstFmt < 0)
+        return -1;
 
     int rotate = 0;
 
@@ -518,7 +572,7 @@ static int convert_image_rga(image_buffer_t* src_img, image_buffer_t* dst_img, i
     //     dstWidth, dstHeight, dstFmt, dst, dst_fd);
     // printf("rotate=%d\n", rotate);
 
-    int usage = 0;
+    int usage = IM_SYNC;
     IM_STATUS ret_rga = IM_STATUS_NOERROR;
 
     // set rga usage
@@ -563,13 +617,13 @@ static int convert_image_rga(image_buffer_t* src_img, image_buffer_t* dst_img, i
     memset(&pat, 0, sizeof(rga_buffer_t));
 
     im_handle_param_t in_param;
-    in_param.width = srcWidth;
-    in_param.height = srcHeight;
+    in_param.width = srcWidthStride;
+    in_param.height = srcHeightStride;
     in_param.format = srcFmt;
 
     im_handle_param_t dst_param;
-    dst_param.width = dstWidth;
-    dst_param.height = dstHeight;
+    dst_param.width = dstWidthStride;
+    dst_param.height = dstHeightStride;
     dst_param.format = dstFmt;
 
     if (use_handle) {
@@ -585,14 +639,14 @@ static int convert_image_rga(image_buffer_t* src_img, image_buffer_t* dst_img, i
             ret = -1;
             goto err;
         }
-        rga_buf_src = wrapbuffer_handle(rga_handle_src, srcWidth, srcHeight, srcFmt, srcWidth, srcHeight);
+        rga_buf_src = wrapbuffer_handle_t(rga_handle_src, srcWidth, srcHeight, srcWidthStride, srcHeightStride, srcFmt);
     } else {
         if (src_phy != NULL) {
-            rga_buf_src = wrapbuffer_physicaladdr(src_phy, srcWidth, srcHeight, srcFmt, srcWidth, srcHeight);
+            rga_buf_src = wrapbuffer_physicaladdr_t(src_phy, srcWidth, srcHeight, srcWidthStride, srcHeightStride, srcFmt);
         } else if (src_fd > 0) {
-            rga_buf_src = wrapbuffer_fd(src_fd, srcWidth, srcHeight, srcFmt, srcWidth, srcHeight);
+            rga_buf_src = wrapbuffer_fd_t(src_fd, srcWidth, srcHeight, srcWidthStride, srcHeightStride, srcFmt);
         } else {
-            rga_buf_src = wrapbuffer_virtualaddr(src, srcWidth, srcHeight, srcFmt, srcWidth, srcHeight);
+            rga_buf_src = wrapbuffer_virtualaddr_t(src, srcWidth, srcHeight, srcWidthStride, srcHeightStride, srcFmt);
         }
     }
 
@@ -609,35 +663,28 @@ static int convert_image_rga(image_buffer_t* src_img, image_buffer_t* dst_img, i
             ret = -1;
             goto err;
         }
-        rga_buf_dst = wrapbuffer_handle(rga_handle_dst, dstWidth, dstHeight, dstFmt, dstWidth, dstHeight);
+        rga_buf_dst = wrapbuffer_handle_t(rga_handle_dst, dstWidth, dstHeight, dstWidthStride, dstHeightStride, dstFmt);
     } else {
         if (dst_phy != NULL) {
-            rga_buf_dst = wrapbuffer_physicaladdr(dst_phy, dstWidth, dstHeight, dstFmt, dstWidth, dstHeight);
+            rga_buf_dst = wrapbuffer_physicaladdr_t(dst_phy, dstWidth, dstHeight, dstWidthStride, dstHeightStride, dstFmt);
         } else if (dst_fd > 0) {
-            rga_buf_dst = wrapbuffer_fd(dst_fd, dstWidth, dstHeight, dstFmt, dstWidth, dstHeight);
+            rga_buf_dst = wrapbuffer_fd_t(dst_fd, dstWidth, dstHeight, dstWidthStride, dstHeightStride, dstFmt);
         } else {
-            rga_buf_dst = wrapbuffer_virtualaddr(dst, dstWidth, dstHeight, dstFmt, dstWidth, dstHeight);
+            rga_buf_dst = wrapbuffer_virtualaddr_t(dst, dstWidth, dstHeight, dstWidthStride, dstHeightStride, dstFmt);
         }
     }
 
     if (drect.width != dstWidth || drect.height != dstHeight) {
         im_rect dst_whole_rect = {0, 0, dstWidth, dstHeight};
-        int imcolor;
-        char* p_imcolor = &imcolor;
-        p_imcolor[0] = color;
-        p_imcolor[1] = color;
-        p_imcolor[2] = color;
-        p_imcolor[3] = color;
+        uint32_t gray = (unsigned char)color;
+        int imcolor = (int)(gray * 0x01010101u);
         printf("fill dst image (x y w h)=(%d %d %d %d) with color=0x%x\n",
             dst_whole_rect.x, dst_whole_rect.y, dst_whole_rect.width, dst_whole_rect.height, imcolor);
         ret_rga = imfill(rga_buf_dst, dst_whole_rect, imcolor);
         if (ret_rga <= 0) {
-            if (dst != NULL) {
-                size_t dst_size = get_image_size(dst_img);
-                memset(dst, color, dst_size);
-            } else {
-                printf("Warning: Can not fill color on target image\n");
-            }
+            printf("RGA fill failed: %s\n", imStrError(ret_rga));
+            ret = -1;
+            goto err;
         }
     }
 
@@ -664,6 +711,8 @@ err:
 
 int convert_image(image_buffer_t* src_img, image_buffer_t* dst_img, image_rect_t* src_box, image_rect_t* dst_box, char color)
 {
+    if (!valid_image_buffers(src_img, dst_img, src_box, dst_box))
+        return -1;
     int ret;
 #if defined(DISABLE_RGA) 
     printf("convert image use cpu\n");
@@ -690,6 +739,8 @@ int convert_image(image_buffer_t* src_img, image_buffer_t* dst_img, image_rect_t
 
 int convert_image_with_letterbox(image_buffer_t* src_image, image_buffer_t* dst_image, letterbox_t* letterbox, char color)
 {
+    if (get_image_size(src_image) <= 0 || get_image_size(dst_image) <= 0)
+        return -1;
     int ret = 0;
     int allow_slight_change = 1;
     int src_w = src_image->width;
@@ -734,6 +785,8 @@ int convert_image_with_letterbox(image_buffer_t* src_image, image_buffer_t* dst_
     if (allow_slight_change == 1 && (resize_h % 2 != 0)) {
         resize_h -= resize_h % 2;
     }
+    if (resize_w <= 0 || resize_h <= 0)
+        return -1;
     // padding
     padding_h = dst_h - resize_h;
     padding_w = dst_w - resize_w;
@@ -778,6 +831,7 @@ int convert_image_with_letterbox(image_buffer_t* src_image, image_buffer_t* dst_
             printf("malloc size %d error\n", dst_size);
             return -1;
         }
+        dst_image->size = dst_size;
     }
     ret = convert_image(src_image, dst_image, &src_box, &dst_box, color);
     return ret;
