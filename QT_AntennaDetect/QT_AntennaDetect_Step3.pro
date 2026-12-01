@@ -47,6 +47,7 @@ INCLUDEPATH += $$PWD/../Antenna_Visioner/include \
                $$PWD/../3rdparty/allocator/include \
                $$PWD/../3rdparty/libhikvision/include \
                $$PWD/../3rdparty/librga/include \
+               $$PWD/../3rdparty/rknpu2/include \
                $$PWD/../3rdparty/jpeg_turbo/include \
                $$PWD/../3rdparty/stb_image \
                $$PWD/../3rdparty/libdrm/include \

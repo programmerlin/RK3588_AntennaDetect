@@ -59,6 +59,7 @@ int convert_image_rga(image_buffer_t* src_image, image_buffer_t* dst_image, imag
  * @return int 
  */
 int convert_image_with_letterbox(image_buffer_t* src_image, image_buffer_t* dst_image, letterbox_t* letterbox, char color);
+int convert_image_with_letterbox_rga(image_buffer_t* src_image, image_buffer_t* dst_image, letterbox_t* letterbox, char color);
 
 /**
  * @brief Get the image size

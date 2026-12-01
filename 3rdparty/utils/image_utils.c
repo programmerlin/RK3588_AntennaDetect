@@ -737,7 +737,7 @@ int convert_image(image_buffer_t* src_img, image_buffer_t* dst_img, image_rect_t
     return ret;
 }
 
-int convert_image_with_letterbox(image_buffer_t* src_image, image_buffer_t* dst_image, letterbox_t* letterbox, char color)
+static int convert_letterbox(image_buffer_t* src_image, image_buffer_t* dst_image, letterbox_t* letterbox, char color, int hardware_only)
 {
     if (get_image_size(src_image) <= 0 || get_image_size(dst_image) <= 0)
         return -1;
@@ -833,6 +833,17 @@ int convert_image_with_letterbox(image_buffer_t* src_image, image_buffer_t* dst_
         }
         dst_image->size = dst_size;
     }
-    ret = convert_image(src_image, dst_image, &src_box, &dst_box, color);
+    ret = hardware_only ? convert_image_rga(src_image, dst_image, &src_box, &dst_box, color)
+                        : convert_image(src_image, dst_image, &src_box, &dst_box, color);
     return ret;
+}
+
+int convert_image_with_letterbox(image_buffer_t* src_image, image_buffer_t* dst_image, letterbox_t* letterbox, char color)
+{
+    return convert_letterbox(src_image, dst_image, letterbox, color, 0);
+}
+
+int convert_image_with_letterbox_rga(image_buffer_t* src_image, image_buffer_t* dst_image, letterbox_t* letterbox, char color)
+{
+    return convert_letterbox(src_image, dst_image, letterbox, color, 1);
 }

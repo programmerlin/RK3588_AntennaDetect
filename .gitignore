@@ -2,3 +2,5 @@
 /dma_buffer_pool/install/
 /rga_validation/build/
 /rga_validation/install/
+/rknn_validation/build/
+/rknn_validation/install/

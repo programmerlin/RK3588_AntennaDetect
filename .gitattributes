@@ -1,3 +1,4 @@
 /platforms/**/*.sh text eol=lf
 /dma_buffer_pool/build.sh text eol=lf
 /rga_validation/build.sh text eol=lf
+/rknn_validation/build.sh text eol=lf

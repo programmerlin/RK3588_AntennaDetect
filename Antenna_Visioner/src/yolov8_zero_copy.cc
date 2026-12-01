@@ -16,17 +16,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <vector>
 
 #include "yolov8.h"
 #include "common.h"
 #include "file_utils.h"
 #include "image_utils.h"
-
-#include "opencv2/core.hpp"
-#include "opencv2/videoio.hpp" // VideoCapture
-#include "opencv2/imgproc.hpp"
-#include "opencv2/imgcodecs.hpp"
-#include "opencv2/opencv.hpp"
 
 static void dump_tensor_attr(rknn_tensor_attr *attr) {
     char dims[128] = {0};
@@ -42,228 +37,178 @@ static void dump_tensor_attr(rknn_tensor_attr *attr) {
            attr->scale);
 }
 
+static bool query_attr(rknn_context context, rknn_query_cmd command, uint32_t index,
+                       rknn_tensor_attr& attr) {
+    attr.index = index;
+    return rknn_query(context, command, &attr, sizeof(attr)) == RKNN_SUCC;
+}
+
+static bool init_tensors(rknn_app_context_t* app_ctx) {
+    rknn_context context = app_ctx->rknn_ctx;
+    auto& io = app_ctx->io_num;
+    if (rknn_query(context, RKNN_QUERY_IN_OUT_NUM, &io, sizeof(io)) != RKNN_SUCC ||
+        io.n_input != 1 || io.n_output != 9) {
+        printf("Expected one input and nine outputs for optimized antenna YOLOv8\n");
+        return false;
+    }
+    app_ctx->input_attrs = static_cast<rknn_tensor_attr*>(calloc(1, sizeof(rknn_tensor_attr)));
+    app_ctx->input_native_attrs = static_cast<rknn_tensor_attr*>(calloc(1, sizeof(rknn_tensor_attr)));
+    app_ctx->output_attrs = static_cast<rknn_tensor_attr*>(calloc(io.n_output, sizeof(rknn_tensor_attr)));
+    app_ctx->output_native_attrs = static_cast<rknn_tensor_attr*>(calloc(io.n_output, sizeof(rknn_tensor_attr)));
+    if (!app_ctx->input_attrs || !app_ctx->input_native_attrs ||
+        !app_ctx->output_attrs || !app_ctx->output_native_attrs)
+        return false;
+
+    auto& input = app_ctx->input_attrs[0];
+    auto& native_input = app_ctx->input_native_attrs[0];
+    if (!query_attr(context, RKNN_QUERY_INPUT_ATTR, 0, input) ||
+        !query_attr(context, RKNN_QUERY_NATIVE_INPUT_ATTR, 0, native_input))
+        return false;
+    if (input.n_dims != 4 || input.dims[0] != 1 ||
+        (input.fmt != RKNN_TENSOR_NCHW && input.fmt != RKNN_TENSOR_NHWC))
+        return false;
+    const bool nchw = input.fmt == RKNN_TENSOR_NCHW;
+    app_ctx->model_channel = input.dims[nchw ? 1 : 3];
+    app_ctx->model_height = input.dims[nchw ? 2 : 1];
+    app_ctx->model_width = input.dims[nchw ? 3 : 2];
+    if (app_ctx->model_channel != 3 || app_ctx->model_width != 640 || app_ctx->model_height != 640 ||
+        native_input.fmt != RKNN_TENSOR_NHWC || native_input.size_with_stride == 0)
+        return false;
+    native_input.type = RKNN_TENSOR_UINT8;
+    dump_tensor_attr(&native_input);
+    app_ctx->input_mems[0] = rknn_create_mem(context, native_input.size_with_stride);
+    if (!app_ctx->input_mems[0] ||
+        rknn_set_io_mem(context, app_ctx->input_mems[0], &native_input) != RKNN_SUCC)
+        return false;
+
+    for (uint32_t index = 0; index < io.n_output; ++index) {
+        auto& attr = app_ctx->output_attrs[index];
+        auto& native = app_ctx->output_native_attrs[index];
+        if (!query_attr(context, RKNN_QUERY_OUTPUT_ATTR, index, attr) ||
+            !query_attr(context, RKNN_QUERY_NATIVE_OUTPUT_ATTR, index, native))
+            return false;
+        const uint32_t grid = 80 >> (index / 3);
+        const uint32_t channels = index % 3 == 0 ? 64 : (index % 3 == 1 ? OBJ_CLASS_NUM : 1);
+        if (attr.fmt != RKNN_TENSOR_NCHW || attr.n_dims != 4 || attr.dims[0] != 1 ||
+            attr.dims[1] != channels || attr.dims[2] != grid || attr.dims[3] != grid ||
+            attr.type != RKNN_TENSOR_INT8 || attr.qnt_type != RKNN_TENSOR_QNT_AFFINE_ASYMMETRIC ||
+            native.type != RKNN_TENSOR_INT8 || native.qnt_type != attr.qnt_type ||
+            native.zp != attr.zp || native.scale != attr.scale || native.size_with_stride == 0) {
+            printf("Unsupported output tensor: %u\n", index);
+            return false;
+        }
+        dump_tensor_attr(&native);
+        app_ctx->output_mems[index] = rknn_create_mem(context, native.size_with_stride);
+        if (!app_ctx->output_mems[index] ||
+            rknn_set_io_mem(context, app_ctx->output_mems[index], &native) != RKNN_SUCC)
+            return false;
+    }
+    app_ctx->is_quant = true;
+    return true;
+}
+
 int init_yolov8_model(const char *model_path, rknn_app_context_t *app_ctx) {
-    int ret;
-    int model_len = 0;
-    char *model;
-    rknn_context ctx = 0;
-
-    // Load RKNN Model
-    model_len = read_data_from_file(model_path, &model);
-    if (model == NULL) {
-        printf("load_model fail!\n");
+    if (!model_path || !app_ctx || app_ctx->rknn_ctx)
+        return -1;
+    char* model = nullptr;
+    int model_len = read_data_from_file(model_path, &model);
+    if (model_len <= 0 || !model) {
+        free(model);
         return -1;
     }
-
-    ret = rknn_init(&ctx, model, model_len, 0, NULL);
+    int ret = rknn_init(&app_ctx->rknn_ctx, model, model_len, 0, nullptr);
     free(model);
-    if (ret < 0) {
-        printf("rknn_init fail! ret=%d\n", ret);
-        return -1;
-    }
-
-    // Get Model Input Output Number
-    rknn_input_output_num io_num;
-    ret = rknn_query(ctx, RKNN_QUERY_IN_OUT_NUM, &io_num, sizeof(io_num));
     if (ret != RKNN_SUCC) {
-        printf("rknn_query fail! ret=%d\n", ret);
+        printf("rknn_init failed: %d\n", ret);
+        app_ctx->rknn_ctx = 0;
         return -1;
     }
-    printf("model input num: %d, output num: %d\n", io_num.n_input, io_num.n_output);
-
-    // Get Model Input Info
-    printf("input tensors:\n");
-    rknn_tensor_attr input_native_attrs[io_num.n_input];
-    memset(input_native_attrs, 0, sizeof(input_native_attrs));
-    for (int i = 0; i < io_num.n_input; i++) {
-        input_native_attrs[i].index = i;
-        ret = rknn_query(ctx, RKNN_QUERY_NATIVE_INPUT_ATTR, &(input_native_attrs[i]), sizeof(rknn_tensor_attr));
-        if (ret != RKNN_SUCC) {
-            printf("rknn_query fail! ret=%d\n", ret);
-            return -1;
-        }
-        dump_tensor_attr(&(input_native_attrs[i]));
-    }
-
-    // default input type is int8 (normalize and quantize need compute in outside)
-    // if set uint8, will fuse normalize and quantize to npu
-    input_native_attrs[0].type = RKNN_TENSOR_UINT8; //告诉NPU我给你的数据类型是UINT8类型的，你用硬件帮我转一下类型
-    app_ctx->input_mems[0] = rknn_create_mem(ctx, input_native_attrs[0].size_with_stride);
-
-    // Set input tensor memory
-    ret = rknn_set_io_mem(ctx, app_ctx->input_mems[0], &input_native_attrs[0]);
-    if (ret < 0) {
-        printf("input_mems rknn_set_io_mem fail! ret=%d\n", ret);
+    rknn_sdk_version version{};
+    if (rknn_query(app_ctx->rknn_ctx, RKNN_QUERY_SDK_VERSION, &version, sizeof(version)) == RKNN_SUCC)
+        printf("RKNN Runtime: %s, driver: %s\n", version.api_version, version.drv_version);
+    if (!init_tensors(app_ctx)) {
+        release_yolov8_model(app_ctx);
         return -1;
     }
-
-    // Get Model Output Info
-    printf("output tensors:\n");
-    rknn_tensor_attr output_native_attrs[io_num.n_output];
-    memset(output_native_attrs, 0, sizeof(output_native_attrs));
-    for (int i = 0; i < io_num.n_output; i++) {
-        output_native_attrs[i].index = i;
-        ret = rknn_query(ctx, RKNN_QUERY_NATIVE_OUTPUT_ATTR, &(output_native_attrs[i]), sizeof(rknn_tensor_attr));
-        if (ret != RKNN_SUCC) {
-            printf("rknn_query fail! ret=%d\n", ret);
-            return -1;
-        }
-        dump_tensor_attr(&(output_native_attrs[i]));
-    }
-
-    // Set output tensor memory
-    for (uint32_t i = 0; i < io_num.n_output; ++i) {
-        app_ctx->output_mems[i] = rknn_create_mem(ctx, output_native_attrs[i].size_with_stride);
-        ret = rknn_set_io_mem(ctx, app_ctx->output_mems[i], &output_native_attrs[i]);
-        if (ret < 0) {
-            printf("output_mems rknn_set_io_mem fail! ret=%d\n", ret);
-            return -1;
-        }
-    }
-
-    // Set to context
-    app_ctx->rknn_ctx = ctx;
-
-    // TODO
-    if (output_native_attrs[0].qnt_type == RKNN_TENSOR_QNT_AFFINE_ASYMMETRIC && output_native_attrs[0].type == RKNN_TENSOR_INT8) {
-        app_ctx->is_quant = true;
-    } else {
-        app_ctx->is_quant = false;
-    }
-
-    rknn_tensor_attr input_attrs[io_num.n_input];
-    memset(input_attrs, 0, sizeof(input_attrs));
-    for (int i = 0; i < io_num.n_input; i++) {
-        input_attrs[i].index = i;
-        ret = rknn_query(ctx, RKNN_QUERY_INPUT_ATTR, &(input_attrs[i]), sizeof(rknn_tensor_attr));
-        if (ret != RKNN_SUCC) {
-            printf("rknn_query fail! ret=%d\n", ret);
-            return -1;
-        }
-    }
-
-    rknn_tensor_attr output_attrs[io_num.n_output];
-    memset(output_attrs, 0, sizeof(output_attrs));
-    for (int i = 0; i < io_num.n_output; i++) {
-        output_attrs[i].index = i;
-        ret = rknn_query(ctx, RKNN_QUERY_OUTPUT_ATTR, &(output_attrs[i]), sizeof(rknn_tensor_attr));
-        if (ret != RKNN_SUCC) {
-            printf("rknn_query fail! ret=%d\n", ret);
-            return -1;
-        }
-    }
-
-    app_ctx->io_num = io_num;
-    app_ctx->input_attrs = (rknn_tensor_attr *)malloc(io_num.n_input * sizeof(rknn_tensor_attr));
-    memcpy(app_ctx->input_attrs, input_attrs, io_num.n_input * sizeof(rknn_tensor_attr));
-    app_ctx->output_attrs = (rknn_tensor_attr *)malloc(io_num.n_output * sizeof(rknn_tensor_attr));
-    memcpy(app_ctx->output_attrs, output_attrs, io_num.n_output * sizeof(rknn_tensor_attr));
-
-    app_ctx->input_native_attrs = (rknn_tensor_attr *)malloc(io_num.n_input * sizeof(rknn_tensor_attr));
-    memcpy(app_ctx->input_native_attrs, input_native_attrs, io_num.n_input * sizeof(rknn_tensor_attr));
-    app_ctx->output_native_attrs = (rknn_tensor_attr *)malloc(io_num.n_output * sizeof(rknn_tensor_attr));
-    memcpy(app_ctx->output_native_attrs, output_native_attrs, io_num.n_output * sizeof(rknn_tensor_attr));
-
-
-    if (input_attrs[0].fmt == RKNN_TENSOR_NCHW) {
-        printf("model is NCHW input fmt\n");
-        app_ctx->model_channel = input_attrs[0].dims[1];
-        app_ctx->model_height = input_attrs[0].dims[2];
-        app_ctx->model_width = input_attrs[0].dims[3];
-    } else {
-        printf("model is NHWC input fmt\n");
-        app_ctx->model_height = input_attrs[0].dims[1];
-        app_ctx->model_width = input_attrs[0].dims[2];
-        app_ctx->model_channel = input_attrs[0].dims[3];
-    }
-    printf("model input height=%d, width=%d, channel=%d\n",
-           app_ctx->model_height, app_ctx->model_width, app_ctx->model_channel);
-
     return 0;
 }
 
-int NC1HWC2_i8_to_NCHW_i8(const int8_t *src, int8_t *dst, int *dims, int channel, int h, int w, int zp, float scale) {
-    int batch  = dims[0];
-    int C1     = dims[1];
-    int C2     = dims[4];
-    int hw_src = dims[2] * dims[3];
-    int hw_dst = h * w;
-    for (int i = 0; i < batch; i++) {
-        const int8_t *src_b = src + i * C1 * hw_src * C2;
-        int8_t        *dst_b = dst + i * channel * hw_dst;
-        for (int c = 0; c < channel; ++c) {
-            int           plane  = c / C2;
-            const int8_t *src_bc = plane * hw_src * C2 + src_b;
-            int           offset = c % C2;
-            for (int cur_h = 0; cur_h < h; ++cur_h)
-                for (int cur_w = 0; cur_w < w; ++cur_w) {
-                    int cur_hw                 = cur_h * w + cur_w;
-                    dst_b[c * hw_dst + cur_hw] = src_bc[C2 * cur_hw + offset] ; // int8-->int8
-                }
-        }
+static bool decode_output(const rknn_tensor_attr& logical, const rknn_tensor_attr& native,
+                          const rknn_tensor_mem* memory, std::vector<int8_t>& output) {
+    const size_t channels = logical.dims[1];
+    const size_t height = logical.dims[2];
+    const size_t width = logical.dims[3];
+    const size_t spatial = height * width;
+    if (!memory || !memory->virt_addr || memory->size < native.size_with_stride)
+        return false;
+    const auto* source = static_cast<const int8_t*>(memory->virt_addr);
+    output.resize(channels * spatial);
+    if (native.fmt == RKNN_TENSOR_NC1HWC2 && native.n_dims == 5 &&
+        native.dims[0] == 1 && native.dims[4] &&
+        static_cast<size_t>(native.dims[1]) * native.dims[4] >= channels &&
+        native.dims[2] >= height && native.dims[3] >= width) {
+        const size_t blocks = native.dims[1];
+        const size_t inner = native.dims[4];
+        const size_t stride = native.w_stride ? native.w_stride : native.dims[3];
+        const size_t plane = static_cast<size_t>(native.dims[2]) * stride;
+        if (stride < width || blocks * plane * inner > memory->size)
+            return false;
+        for (size_t channel = 0; channel < channels; ++channel)
+            for (size_t row = 0; row < height; ++row)
+                for (size_t column = 0; column < width; ++column)
+                    output[channel * spatial + row * width + column] =
+                        source[((channel / inner) * plane + row * stride + column) * inner + channel % inner];
+        return true;
     }
-
-    return 0;
+    if (native.fmt == RKNN_TENSOR_NCHW && native.n_dims == 4 &&
+        native.dims[0] == 1 && native.dims[1] >= channels && native.dims[2] >= height &&
+        native.dims[3] >= width) {
+        const size_t stride = native.w_stride ? native.w_stride : native.dims[3];
+        const size_t plane = static_cast<size_t>(native.dims[2]) * stride;
+        if (stride < width || channels * plane > memory->size)
+            return false;
+        for (size_t channel = 0; channel < channels; ++channel)
+            for (size_t row = 0; row < height; ++row)
+                memcpy(output.data() + channel * spatial + row * width,
+                       source + channel * plane + row * stride, width);
+        return true;
+    }
+    printf("Unsupported native layout: %s\n", get_format_string(native.fmt));
+    return false;
 }
 
 int release_yolov8_model(rknn_app_context_t *app_ctx) {
-    int ret;
-    if (app_ctx->input_attrs != NULL) {
-        free(app_ctx->input_attrs);
-        app_ctx->input_attrs = NULL;
+    if (!app_ctx)
+        return -1;
+    int result = 0;
+    if (app_ctx->rknn_ctx) {
+        for (auto* memory : app_ctx->input_mems)
+            if (memory && rknn_destroy_mem(app_ctx->rknn_ctx, memory) != RKNN_SUCC)
+                result = -1;
+        for (auto* memory : app_ctx->output_mems)
+            if (memory && rknn_destroy_mem(app_ctx->rknn_ctx, memory) != RKNN_SUCC)
+                result = -1;
+        if (rknn_destroy(app_ctx->rknn_ctx) != RKNN_SUCC)
+            result = -1;
     }
-    if (app_ctx->output_attrs != NULL) {
-        free(app_ctx->output_attrs);
-        app_ctx->output_attrs = NULL;
-    }
-    if (app_ctx->input_native_attrs != NULL) {
-        free(app_ctx->input_native_attrs);
-        app_ctx->input_native_attrs = NULL;
-    }
-    if (app_ctx->output_native_attrs != NULL) {
-        free(app_ctx->output_native_attrs);
-        app_ctx->output_native_attrs = NULL;
-    }
-
-    for (int i = 0; i < app_ctx->io_num.n_input; i++) {
-        if (app_ctx->input_mems[i] != NULL) {
-            ret = rknn_destroy_mem(app_ctx->rknn_ctx, app_ctx->input_mems[i]);
-            if (ret != RKNN_SUCC) {
-                printf("rknn_destroy_mem fail! ret=%d\n", ret);
-                return -1;
-            }
-        }
-    }
-    for (int i = 0; i < app_ctx->io_num.n_output; i++) {
-        if (app_ctx->output_mems[i] != NULL) {
-            ret = rknn_destroy_mem(app_ctx->rknn_ctx, app_ctx->output_mems[i]);
-            if (ret != RKNN_SUCC) {
-                printf("rknn_destroy_mem fail! ret=%d\n", ret);
-                return -1;
-            }
-        }
-    }
-    if (app_ctx->rknn_ctx != 0) {
-        ret = rknn_destroy(app_ctx->rknn_ctx);
-        if (ret != RKNN_SUCC) {
-            printf("rknn_destroy fail! ret=%d\n", ret);
-            return -1;
-        }
-        app_ctx->rknn_ctx = 0;
-
-    }
-    return 0;
+    free(app_ctx->input_attrs);
+    free(app_ctx->output_attrs);
+    free(app_ctx->input_native_attrs);
+    free(app_ctx->output_native_attrs);
+    memset(app_ctx, 0, sizeof(*app_ctx));
+    return result;
 }
 
-int inference_yolov8_model(rknn_app_context_t *app_ctx, image_buffer_t *img, object_detect_result_list *od_results) {
+int inference_yolov8_model(rknn_app_context_t *app_ctx, image_buffer_t *img,
+                           object_detect_result_list *od_results, bool require_rga) {
     int ret;
-    image_buffer_t dst_img;
-    letterbox_t letter_box;
+    image_buffer_t dst_img{};
+    letterbox_t letter_box{};
     const float nms_threshold = NMS_THRESH;      // 默认的NMS阈值
     const float box_conf_threshold = BOX_THRESH; // 默认的置信度阈值
     int bg_color = 114;
 
-    if ((!app_ctx) || !(img) || (!od_results)) {
+    if (!app_ctx || !app_ctx->rknn_ctx || !app_ctx->input_mems[0] || !img || !od_results) {
         return -1;
     }
 
@@ -274,12 +219,15 @@ int inference_yolov8_model(rknn_app_context_t *app_ctx, image_buffer_t *img, obj
     // Pre Process
     dst_img.width = app_ctx->model_width;
     dst_img.height = app_ctx->model_height;
+    dst_img.width_stride = app_ctx->input_native_attrs[0].w_stride;
+    dst_img.height_stride = app_ctx->input_native_attrs[0].h_stride;
     dst_img.format = IMAGE_FORMAT_RGB888;
-    dst_img.size = get_image_size(&dst_img);
+    dst_img.size = app_ctx->input_mems[0]->size;
     dst_img.fd = app_ctx->input_mems[0]->fd;
     dst_img.virt_addr = (unsigned char*)app_ctx->input_mems[0]->virt_addr;
 
-    if (dst_img.virt_addr == NULL && dst_img.fd == 0) {
+    if ((dst_img.virt_addr == NULL && dst_img.fd <= 0) ||
+        get_image_size(&dst_img) <= 0 || get_image_size(&dst_img) > dst_img.size) {
         printf("malloc buffer size:%d fail!\n", dst_img.size);
         return -1;
     }
@@ -298,7 +246,13 @@ int inference_yolov8_model(rknn_app_context_t *app_ctx, image_buffer_t *img, obj
     //     }
     //     printf("DEBUG: Memory has been painted RED manually.\n");
     // }
-    ret = convert_image_with_letterbox(img, &dst_img, &letter_box, bg_color);
+    if (require_rga) {
+        if (img->fd <= 0 || dst_img.fd <= 0)
+            return -1;
+        ret = convert_image_with_letterbox_rga(img, &dst_img, &letter_box, bg_color);
+    } else {
+        ret = convert_image_with_letterbox(img, &dst_img, &letter_box, bg_color);
+    }
     if (ret < 0) {
         printf("convert_image_with_letterbox fail! ret=%d\n", ret);
         return -1;
@@ -331,37 +285,17 @@ int inference_yolov8_model(rknn_app_context_t *app_ctx, image_buffer_t *img, obj
     }
 
     //NC1HWC2 to NCHW
-    rknn_output outputs[app_ctx->io_num.n_output];
-    memset(outputs, 0, sizeof(outputs));
-    for (uint32_t i = 0; i < app_ctx->io_num.n_output; i++) {
-        int   channel = app_ctx->output_attrs[i].dims[1];
-        int   h       = app_ctx->output_attrs[i].n_dims > 2 ? app_ctx->output_attrs[i].dims[2] : 1;
-        int   w       = app_ctx->output_attrs[i].n_dims > 3 ? app_ctx->output_attrs[i].dims[3] : 1;
-        int   hw      = h * w;
-        int   zp      = app_ctx->output_native_attrs[i].zp;
-        float scale   = app_ctx->output_native_attrs[i].scale;
-        if (app_ctx->is_quant) {
-            outputs[i].size = app_ctx->output_native_attrs[i].n_elems * sizeof(int8_t);
-            outputs[i].buf = (int8_t *)malloc(outputs[i].size);
-            if (app_ctx->output_native_attrs[i].fmt == RKNN_TENSOR_NC1HWC2) {
-                NC1HWC2_i8_to_NCHW_i8((int8_t *)app_ctx->output_mems[i]->virt_addr, (int8_t *)outputs[i].buf,
-                                      (int *)app_ctx->output_native_attrs[i].dims, channel, h, w, zp, scale);
-            } else {
-                memcpy(outputs[i].buf, app_ctx->output_mems[i]->virt_addr, outputs[i].size);
-            }
-        } else {
-            printf("Currently zero copy does not support fp16!\n");
-            goto out;
-        }
+    std::vector<rknn_output> outputs(app_ctx->io_num.n_output);
+    std::vector<std::vector<int8_t>> decoded(app_ctx->io_num.n_output);
+    for (uint32_t index = 0; index < app_ctx->io_num.n_output; ++index) {
+        if (rknn_mem_sync(app_ctx->rknn_ctx, app_ctx->output_mems[index],
+                          RKNN_MEMORY_SYNC_FROM_DEVICE) != RKNN_SUCC ||
+            !decode_output(app_ctx->output_attrs[index], app_ctx->output_native_attrs[index],
+                           app_ctx->output_mems[index], decoded[index]))
+            return -1;
+        outputs[index].index = index;
+        outputs[index].size = decoded[index].size();
+        outputs[index].buf = decoded[index].data();
     }
-
-    // Post Process
-    post_process(app_ctx, outputs, &letter_box, box_conf_threshold, nms_threshold, od_results);
-
-    for (int i = 0; i < app_ctx->io_num.n_output; i++) {
-        free(outputs[i].buf);
-    }
-
-out:
-    return ret;
+    return post_process(app_ctx, outputs.data(), &letter_box, box_conf_threshold, nms_threshold, od_results);
 }

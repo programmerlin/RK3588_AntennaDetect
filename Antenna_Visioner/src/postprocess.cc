@@ -347,7 +347,7 @@ static int process_i8(int8_t *box_tensor, int32_t box_zp, float box_scale,
             //    }
             //}
 
-            int8_t max_score = -score_zp;
+            int8_t max_score = -128;
             for (int c= 0; c< OBJ_CLASS_NUM; c++){
                 if ((score_tensor[offset] > score_thres_i8) && (score_tensor[offset] > max_score))
                 {
@@ -358,7 +358,7 @@ static int process_i8(int8_t *box_tensor, int32_t box_zp, float box_scale,
             }
 
             // compute box
-            if (max_score> score_thres_i8){
+            if (max_class_id >= 0 && max_score > score_thres_i8){
                 offset = i* grid_w + j;
                 float box[4];
                 float before_dfl[dfl_len*4];
@@ -689,9 +689,9 @@ int init_post_process()
     return 0;
 }
 
-char *coco_cls_to_name(int cls_id)
+const char *coco_cls_to_name(int cls_id)
 {
-    if (cls_id >= OBJ_CLASS_NUM)
+    if (cls_id < 0 || cls_id >= OBJ_CLASS_NUM)
     {
         return "null";
     }

@@ -16,8 +16,8 @@
 #ifndef _RKNN_DEMO_YOLOV8_H_
 #define _RKNN_DEMO_YOLOV8_H_
 
-#include "../../3rdparty/rknpu2/include/rknn_api.h"
-#include "../../3rdparty/utils/common.h"
+#include <rknn_api.h>
+#include "common.h"
 
 #if defined(RV1106_1103) 
     typedef struct {
@@ -56,6 +56,11 @@ int init_yolov8_model(const char* model_path, rknn_app_context_t* app_ctx);
 
 int release_yolov8_model(rknn_app_context_t* app_ctx);
 
+#if defined(ZERO_COPY)
+int inference_yolov8_model(rknn_app_context_t* app_ctx, image_buffer_t* img,
+                           object_detect_result_list* od_results, bool require_rga = false);
+#else
 int inference_yolov8_model(rknn_app_context_t* app_ctx, image_buffer_t* img, object_detect_result_list* od_results);
+#endif
 
 #endif //_RKNN_DEMO_YOLOV8_H_
