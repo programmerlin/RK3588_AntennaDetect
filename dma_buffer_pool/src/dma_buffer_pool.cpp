@@ -2,6 +2,8 @@
 #include <iostream>
 #include "dma_alloc.h"
 #include <memory>
+#include <cstdint>
+#include <limits>
 
 DmaBufferPool::DmaBufferPool() 
 {
@@ -13,70 +15,79 @@ DmaBufferPool::~DmaBufferPool()
     destroy_pool();
 }
 
-bool DmaBufferPool::alloc_pool(int count, int width, int height, BufferFormat format)
+bool DmaBufferPool::alloc_pool(int count, int width, int height, BufferFormat format,
+                              const char* heapPath)
 {
-    int bufferSize;
+    uint64_t bufferSize;
     
     /* param check */
-    if (!count) {
+    if (count <= 0) {
         std::cerr << "[err]: Buffer number can't be 0!" << std::endl;
         return false;  
     }
-    if (!width || !height) {
+    if (width <= 0 || height <= 0) {
         std::cerr << "[err]: Buffer's length of side can't be 0!" << std::endl;
         return false;       
     }
 
-    // Ê¹ÓÃÇ¿ÀàĞÍÃ¶¾Ù (enum class) µÄ×÷ÓÃÓò½âÎö
-    if (format == BufferFormat::YUV422)
-        bufferSize = width * height * 2;
+    // ä½¿ç”¨å¼ºç±»å‹æšä¸¾ (enum class) çš„ä½œç”¨åŸŸè§£æ
+    const uint64_t pixels = static_cast<uint64_t>(width) * height;
+    if (format == BufferFormat::YUV422 && width % 2 == 0)
+        bufferSize = pixels * 2;
     else if (format == BufferFormat::RGB888)
-        bufferSize = width * height * 3;
-    else if (format == BufferFormat::NV12)
-        bufferSize = width * height * 3 / 2; // NV12 ÊÇ 1.5 ±¶
+        bufferSize = pixels * 3;
+    else if (format == BufferFormat::NV12 && width % 2 == 0 && height % 2 == 0)
+        bufferSize = pixels * 3 / 2;
     else
-        bufferSize = width * height * 2; // Ä¬ÈÏ¶µµ×
+        return false;
+
+    if (bufferSize > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+        std::cerr << "[err]: DMA buffer size exceeds supported range!" << std::endl;
+        return false;
+    }
+
+    const char* selectedHeap = heapPath ? heapPath : DMA_HEAP_DMA32_UNCACHE_PATCH;
     
     for (int i = 0; i < count; ++i) {
-        std::unique_ptr<DmaBuffer_t> newBuf = std::make_unique<DmaBuffer_t>();//ÒıÈëÖÇÄÜÖ¸Õë·ÖÅäcount¿éDmaBuffer_t½á¹¹ÌåÄÚ´æ
+        std::unique_ptr<DmaBuffer_t> newBuf = std::make_unique<DmaBuffer_t>();//å¼•å…¥æ™ºèƒ½æŒ‡é’ˆåˆ†é…countå—DmaBuffer_tç»“æ„ä½“å†…å­˜
         
         /* alloc DMA physical buffer */
-        newBuf->bufferSize = bufferSize;
+        newBuf->bufferSize = static_cast<int>(bufferSize);
         newBuf->width = width;
         newBuf->height = height;
         
-        //²»Ê¹ÓÃ»º´æĞ´Èë£¬ÈÃCPUÌø¹ı»º´æÇøÖ±½ÓĞ´ÈëÎïÀíÄÚ´æ£¬È·±£DMAÓ²¼şÄÜ¹»µÚÒ»Ê±¼ä¿´µ½×îĞÂÊı¾İ
-        //dma_buf_allocº¯Êı×îÖÕ·µ»ØµÄdmaFd»á±»DMAÓ²¼şÖ±½ÓÊ¹ÓÃ£¬virtAddrÔòÊÇCPU·ÃÎÊÕâ¿éÄÚ´æµÄĞéÄâµØÖ·£¬Á½Õß¶¼±ØĞëÕıÈ··ÖÅä
-        int ret = dma_buf_alloc(DMA_HEAP_DMA32_UNCACHE_PATCH, newBuf->bufferSize, 
+        //ä¸ä½¿ç”¨ç¼“å­˜å†™å…¥ï¼Œè®©CPUè·³è¿‡ç¼“å­˜åŒºç›´æ¥å†™å…¥ç‰©ç†å†…å­˜ï¼Œç¡®ä¿DMAç¡¬ä»¶èƒ½å¤Ÿç¬¬ä¸€æ—¶é—´çœ‹åˆ°æœ€æ–°æ•°æ®
+        //dma_buf_allocå‡½æ•°æœ€ç»ˆè¿”å›çš„dmaFdä¼šè¢«DMAç¡¬ä»¶ç›´æ¥ä½¿ç”¨ï¼ŒvirtAddråˆ™æ˜¯CPUè®¿é—®è¿™å—å†…å­˜çš„è™šæ‹Ÿåœ°å€ï¼Œä¸¤è€…éƒ½å¿…é¡»æ­£ç¡®åˆ†é…
+        int ret = dma_buf_alloc(selectedHeap, newBuf->bufferSize,
                                 &(newBuf->dmaFd), &(newBuf->virtAddr));
         if (ret < 0 || newBuf->virtAddr == nullptr) {
             std::cerr << "[err]: Failed to allocate DMA buffer!" << std::endl;
-            destroy_pool(); // ÉêÇëÊ§°Ü£¬°²È«³·ÍË
+            destroy_pool(); // ç”³è¯·å¤±è´¥ï¼Œå®‰å…¨æ’¤é€€
             return false;
         }
         
-        /* ³É¹¦·ÖÅä DMA ÄÚ´æºó£¬°ş¶á unique_ptr µÄ¿ØÖÆÈ¨£¬½»¸øÔ­Ê¼Á´±í */
+        /* æˆåŠŸåˆ†é… DMA å†…å­˜åï¼Œå‰¥å¤º unique_ptr çš„æ§åˆ¶æƒï¼Œäº¤ç»™åŸå§‹é“¾è¡¨ */
         DmaBuffer_t* rawBuf = newBuf.release();
         
-        /* µÇ¼Çµ½È«Á¿»¨Ãû²á£¬±£Ö¤Ïú»ÙÊ±²»Â©Ò»¸ö */
+        /* ç™»è®°åˆ°å…¨é‡èŠ±åå†Œï¼Œä¿è¯é”€æ¯æ—¶ä¸æ¼ä¸€ä¸ª */
         allBuffers_.push_back(rawBuf);
 
-        /* Í·²å·¨£ºÈ·±£Í·½ÚµãÖ¸ÕëÖ¸ÏòÕıÈ· */
-        rawBuf->next = head_; //ĞÂ½ÚµãµÄnextÖ¸Ïòµ±Ç°µÄhead_£¬ĞÎ³ÉÁ´±íÁ¬½Ó
-        head_ = rawBuf; //head_¸üĞÂÎªĞÂ½Úµã£¬Íê³ÉÍ·²å
+        /* å¤´æ’æ³•ï¼šç¡®ä¿å¤´èŠ‚ç‚¹æŒ‡é’ˆæŒ‡å‘æ­£ç¡® */
+        rawBuf->next = head_; //æ–°èŠ‚ç‚¹çš„nextæŒ‡å‘å½“å‰çš„head_ï¼Œå½¢æˆé“¾è¡¨è¿æ¥
+        head_ = rawBuf; //head_æ›´æ–°ä¸ºæ–°èŠ‚ç‚¹ï¼Œå®Œæˆå¤´æ’
     }
     return true;
 }
 
 void DmaBufferPool::destroy_pool()
 {
-    std::lock_guard<std::mutex> lock(poolMutex_); //È·±£Ïú»Ù¹ı³ÌÏß³Ì°²È«£¬²»ÈÃÆäËûÏß³Ì·ÃÎÊ
+    std::lock_guard<std::mutex> lock(poolMutex_); //ç¡®ä¿é”€æ¯è¿‡ç¨‹çº¿ç¨‹å®‰å…¨ï¼Œä¸è®©å…¶ä»–çº¿ç¨‹è®¿é—®
     
-    /* ±éÀúÈ«Á¿»¨Ãû²á£¬ÎŞ²î±ğ»÷É±ËùÓĞ·ÖÅä¹ıµÄÄÚ´æ */
+    /* éå†å…¨é‡èŠ±åå†Œï¼Œæ— å·®åˆ«å‡»æ€æ‰€æœ‰åˆ†é…è¿‡çš„å†…å­˜ */
     for (DmaBuffer_t* current : allBuffers_) {
         if (current != nullptr) {
             if (current->dmaFd >= 0 || current->virtAddr != nullptr) {
-                dma_buf_free(current->bufferSize, &(current->dmaFd), &(current->virtAddr));
+                dma_buf_free(current->bufferSize, &(current->dmaFd), current->virtAddr);
                 std::cout << "DMA buffer freed. Fd: " << current->dmaFd << std::endl;
             }
             delete current; 
@@ -85,7 +96,7 @@ void DmaBufferPool::destroy_pool()
     
     allBuffers_.clear();
     head_ = nullptr;
-    std::cout << "ÄÚ´æ³ØÒÑ³¹µ×Ïú»Ù£¡" << std::endl;    
+    std::cout << "å†…å­˜æ± å·²å½»åº•é”€æ¯ï¼" << std::endl;
 }
 
 DmaBuffer_t* DmaBufferPool::get_buffer() 
@@ -97,8 +108,8 @@ DmaBuffer_t* DmaBufferPool::get_buffer()
     DmaBuffer_t* buf = head_;
     head_ = head_->next; 
     
-    buf->ifUse.store(true); // ±ê¼ÇÎªÒÑÕ¼ÓÃ
-    buf->next = nullptr;    // ¶Ï¿ªËüÓëÁ´±íµÄÁªÏµ£¬·ÀÖ¹Íâ²¿ÂÒÖ¸
+    buf->ifUse.store(true); // æ ‡è®°ä¸ºå·²å ç”¨
+    buf->next = nullptr;    // æ–­å¼€å®ƒä¸é“¾è¡¨çš„è”ç³»ï¼Œé˜²æ­¢å¤–éƒ¨ä¹±æŒ‡
     
     return buf;
 }
@@ -107,11 +118,11 @@ void DmaBufferPool::release_buffer(DmaBuffer_t* buf)
 {
     if (buf == nullptr) return;
     
-    buf->ifUse.store(false); // »Ö¸´Îª¿ÕÏĞ×´Ì¬
+    buf->ifUse.store(false); // æ¢å¤ä¸ºç©ºé—²çŠ¶æ€
 
     std::lock_guard<std::mutex> lock(poolMutex_);
         
-    /* Í·²å·¨£º½«¹é»¹µÄ½ÚµãÖØĞÂ·Å»ØÁ´±íÍ·²¿ */
+    /* å¤´æ’æ³•ï¼šå°†å½’è¿˜çš„èŠ‚ç‚¹é‡æ–°æ”¾å›é“¾è¡¨å¤´éƒ¨ */
     buf->next = head_;
     head_ = buf;
 }

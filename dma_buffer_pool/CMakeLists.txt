@@ -1,49 +1,49 @@
-cmake_minimum_required(VERSION 3.4.1)
+cmake_minimum_required(VERSION 3.10)
 
-project(dma_buffer_pool)
+project(dma_buffer_pool LANGUAGES CXX)
 
-set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wl,--allow-shlib-undefined")
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wl,--allow-shlib-undefined") 
 set(CMAKE_CXX_STANDARD 14)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# 设置安装路径
-if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-    message(STATUS "Running as STANDALONE project. Setting local install prefix.")
-    set(CMAKE_INSTALL_PREFIX ${CMAKE_CURRENT_SOURCE_DIR}/install)
-else()
-    message(STATUS "Running as SUB-PROJECT. Using parent's install prefix: ${CMAKE_INSTALL_PREFIX}")
+if(NOT TARGET_SOC)
+    set(TARGET_SOC rk3568)
+endif()
+if(NOT TARGET_SOC STREQUAL "rk3568" AND NOT TARGET_SOC STREQUAL "rk3588")
+    message(FATAL_ERROR "Unsupported TARGET_SOC: ${TARGET_SOC}")
 endif()
 
-
-# RPATH 设置 (解决运行找不到库的问题)
-set(CMAKE_SKIP_INSTALL_RPATH FALSE)
-set(CMAKE_BUILD_WITH_INSTALL_RPATH TRUE)
-set(CMAKE_INSTALL_RPATH "${CMAKE_INSTALL_PREFIX}/lib")
-
-add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../3rdparty/ 3rdparty.out) # 进入3rdparty/目录执行CMakeLists文件添加第三方库的子目录，确保它被正确编译和链接
 if(NOT TARGET allocator_obj)
     add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../3rdparty/allocator allocator.out)
 endif()
 
-# 编译库
-add_library(dma_buffer_pool_lib STATIC
-    src/dma_buffer_pool.cpp
-)
-
+find_package(Threads REQUIRED)
+add_library(dma_buffer_pool_lib STATIC src/dma_buffer_pool.cpp)
 target_include_directories(dma_buffer_pool_lib PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
+target_link_libraries(dma_buffer_pool_lib PUBLIC allocator_obj Threads::Threads)
 
-target_link_libraries(dma_buffer_pool_lib PUBLIC
-    allocator_obj
-)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
+        set(CMAKE_INSTALL_PREFIX "${CMAKE_CURRENT_SOURCE_DIR}/install/${TARGET_SOC}")
+    endif()
 
-# 编译可执行程序
-# add_executable(usb_hikvisioner_demo
-#     src/test_demo.cpp
-# )
+    add_executable(dma_pool_smoke tests/dma_pool_smoke.cpp)
+    target_link_libraries(dma_pool_smoke PRIVATE dma_buffer_pool_lib)
+    target_compile_definitions(dma_pool_smoke PRIVATE DMA_TARGET_SOC="${TARGET_SOC}")
 
-# target_link_libraries(usb_hikvisioner_demo
-#     usb_hikvisioner_lib
-# )
+    add_executable(dma_pool_logic_test tests/dma_pool_logic_test.cpp src/dma_buffer_pool.cpp)
+    target_include_directories(dma_pool_logic_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/../3rdparty/allocator/include
+    )
+    target_link_libraries(dma_pool_logic_test PRIVATE Threads::Threads)
+
+    enable_testing()
+    add_test(NAME dma_pool_logic_test COMMAND dma_pool_logic_test)
+
+    install(TARGETS allocator_obj dma_buffer_pool_lib ARCHIVE DESTINATION lib)
+    install(TARGETS dma_pool_smoke dma_pool_logic_test RUNTIME DESTINATION .)
+    install(DIRECTORY include/ DESTINATION include)
+    install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/../3rdparty/allocator/include/dma_alloc.h DESTINATION include)
+endif()

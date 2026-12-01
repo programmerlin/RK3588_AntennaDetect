@@ -4,7 +4,7 @@
 #include <mutex>
 #include <vector>
 
-//��ͬ�����ݸ�ʽ����ͬ�ķ�������������и�ʽ��ÿ������ռ�õ��ֽ��������յ��µײ������ڴ�����С��ͬ
+//不同的数据格式，不同的方面包括数据排列格式和每个像素占用的字节数，最终导致底层物理内存分配大小不同
 enum class BufferFormat {
     YUV422,
     RGB888,
@@ -12,26 +12,26 @@ enum class BufferFormat {
 };
 
 /************************************************
- * @brief DMA �ڴ��ڵ�ṹ��
- * @note ��Ϊһ�����������ڵ㣬ͬʱ�����ײ� DMA �����ڴ��Ԫ����
+ * @brief DMA 内存块节点结构体
+ * @note 作为一个单向链表节点，同时管理底层 DMA 物理内存的元数据
  ************************************************/
 struct DmaBuffer_t {
-    int dmaFd;               ///< DMA �ļ������� (File Descriptor)
-    void* virtAddr;          ///< CPU ӳ��������ַ
-    std::atomic<bool> ifUse; ///< ����״̬��ǣ�true ��ʾ���ڱ�ҵ��ռ��
-    int bufferSize;          ///< �ڴ���ʵ���ֽڴ�С
-    int width;               ///< ͼ�����
-    int height;              ///< ͼ��߶�
-    DmaBuffer_t* next;       ///< ָ����һ�����нڵ��ָ��
+    int dmaFd;               ///< DMA 文件描述符 (File Descriptor)
+    void* virtAddr;          ///< CPU 映射的虚拟地址
+    std::atomic<bool> ifUse; ///< 无锁状态标记，true 表示正在被业务占用
+    int bufferSize;          ///< 内存块的实际字节大小
+    int width;               ///< 图像宽度
+    int height;              ///< 图像高度
+    DmaBuffer_t* next;       ///< 指向下一个空闲节点的指针
 
     DmaBuffer_t() : dmaFd(-1), virtAddr(nullptr), ifUse(false), 
                     bufferSize(0), width(0), height(0), next(nullptr) {}
 };
 
 /************************************************
- * @brief DMA �����ڴ�ع�����
- * @details ���ڿ������� (Free List) ��ȫ��������ĸ������㿽���ڴ�أ�
- * רΪ��Ե����ƽ̨���칹Ӳ��ģ����ơ�
+ * @brief DMA 物理内存池管理类
+ * @details 基于空闲链表 (Free List) 和全量花名册的高性能零拷贝内存池，
+ * 专为边缘计算平台的异构硬件模块设计。
  ************************************************/
 class DmaBufferPool
 {
@@ -41,41 +41,42 @@ public:
     DmaBufferPool();
     ~DmaBufferPool();
 
-    //��ֹ�����͸�ֵ��������������µײ� DMA ��Դй©��˫���ͷ�
+    //禁止拷贝和赋值，避免误操作导致底层 DMA 资源泄漏或双重释放
     DmaBufferPool(const DmaBufferPool&) = delete;
     DmaBufferPool& operator=(const DmaBufferPool&) = delete;
 
     /**
-     * @brief ���䲢��ʼ���ײ� DMA �ڴ��
-     * @param count  ��ҪԤ����� DMA �ڴ������
-     * @param width  ͼ�����
-     * @param height ͼ��߶�
-     * @param format ͼ���ʽ (�������յ������ڴ�����С)
-     * @return true ����ɹ� | false ����ʧ��
+     * @brief 分配并初始化底层 DMA 内存池
+     * @param count  需要预分配的 DMA 内存块数量
+     * @param width  图像宽度
+     * @param height 图像高度
+     * @param format 图像格式 (决定最终的物理内存分配大小)
+     * @return true 分配成功 | false 分配失败
      */
-    bool alloc_pool(int count, int width, int height, BufferFormat format);
+    bool alloc_pool(int count, int width, int height, BufferFormat format,
+                    const char* heapPath = nullptr);
 
     /**
-     * @brief ���������ڴ�ز��ͷ����еײ� DRM/DMA �����ڴ�
+     * @brief 彻底销毁内存池并释放所有底层 DRM/DMA 物理内存
      */
-    void destroy_pool(); // C++ �淶 2�������б�����Ҫд void
+    void destroy_pool(); // C++ 规范 2：参数列表不需要写 void
 
     /**
-     * @brief ���ڴ���л�ȡһ����е� DMA �ڴ� (��ջ)
-     * @return DmaBuffer_t* �ɹ����ؿ����ڴ��ָ�룬�ؿ��򷵻� nullptr
+     * @brief 从内存池中获取一块空闲的 DMA 内存 (出栈)
+     * @return DmaBuffer_t* 成功返回可用内存块指针，池空则返回 nullptr
      */
     DmaBuffer_t* get_buffer();
 
     /**
-     * @brief ��ʹ����ϵ� DMA �ڴ��黹���ڴ�� (��ջ)
-     * @param buf ��Ҫ�黹���ڴ��ָ��
+     * @brief 将使用完毕的 DMA 内存块归还给内存池 (入栈)
+     * @param buf 需要归还的内存块指针
      */
     void release_buffer(DmaBuffer_t* buf);
 
 private:
-    // C++ �淶 3��˽�г�Ա����ͳһ���Ϻ�׺�»��� `_`�������־ֲ�����
-    DmaBuffer_t* head_;                      ///< ����������ͷָ��
-    std::mutex poolMutex_;                   ///< ���������ṹ�ĳ���ջ������
-    std::vector<DmaBuffer_t*> allBuffers_;   ///< ȫ�������ᣬ��������ʱ�ľ��԰�ȫ׷��
+    // C++ 规范 3：私有成员变量统一加上后缀下划线 `_`，以区分局部变量
+    DmaBuffer_t* head_;                      ///< 空闲链表的头指针
+    std::mutex poolMutex_;                   ///< 保护链表结构的出入栈互斥锁
+    std::vector<DmaBuffer_t*> allBuffers_;   ///< 全量花名册，用于销毁时的绝对安全追踪
 };
 

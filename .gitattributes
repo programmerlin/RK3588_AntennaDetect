@@ -1,0 +1,2 @@
+/platforms/**/*.sh text eol=lf
+/dma_buffer_pool/build.sh text eol=lf

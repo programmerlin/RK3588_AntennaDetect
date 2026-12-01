@@ -47,7 +47,6 @@
 #include <sys/time.h>
 
 #include "dma_alloc.h"
-#include "RgaUtils.h"
 
 typedef unsigned long long __u64;
 typedef  unsigned int __u32;
@@ -125,6 +124,7 @@ int dma_buf_alloc(const char *path, size_t size, int *fd, void **va) {
     ret = ioctl(dma_heap_fd, DMA_HEAP_IOCTL_ALLOC, &buf_data);
     if (ret < 0) {
         printf("RK_DMA_HEAP_ALLOC_BUFFER failed\n");
+        close(dma_heap_fd);
         return ret;
     }
 
@@ -137,8 +137,11 @@ int dma_buf_alloc(const char *path, size_t size, int *fd, void **va) {
     /* mmap contiguors buffer to user */
     mmap_va = (void *)mmap(NULL, buf_data.len, prot, MAP_SHARED, buf_data.fd, 0);
     if (mmap_va == MAP_FAILED) {
-        printf("mmap failed: %s\n", strerror(errno));
-        return -errno;
+        int mmap_errno = errno;
+        printf("mmap failed: %s\n", strerror(mmap_errno));
+        close(buf_data.fd);
+        close(dma_heap_fd);
+        return -mmap_errno;
     }
 
     *va = mmap_va;
@@ -150,13 +153,13 @@ int dma_buf_alloc(const char *path, size_t size, int *fd, void **va) {
 }
 
 void dma_buf_free(size_t size, int *fd, void *va) {
-    int len;
+    if (va != NULL && size != 0)
+        munmap(va, size);
 
-    len =  size;
-    munmap(va, len);
-
-    close(*fd);
-    *fd = -1;
+    if (fd != NULL && *fd >= 0) {
+        close(*fd);
+        *fd = -1;
+    }
 }
 
 

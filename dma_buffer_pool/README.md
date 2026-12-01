@@ -21,29 +21,47 @@
 ## 🛠️ 环境依赖
 
 * **C++ 标准** : 强制要求 C++14 (`CMAKE_CXX_STANDARD 14`)
-* **构建工具** : CMake 3.4.1 或更高版本
-* **交叉编译器** : `aarch64-linux-gnu-gcc` (推荐 Linaro GCC 6.3.1-2017.05)
+* **构建工具** : CMake 3.10 或更高版本
+* **交叉编译器** : RK3568 使用原 Linaro 工具链；RK3588 使用 ELF2 Buildroot SDK
 * **底层依赖** : 依赖同级或父级目录下的 `allocator_obj` 库实现 DMA 底层分配。
 
 ## 📦 交叉编译与构建
 
 本项目提供了一键式交叉编译脚本。该脚本会自动配置目标板的 GCC/G++ 环境变量，并执行 CMake 构建和安装。
 
-**执行编译：**
+**执行编译（Linux 开发环境）：**
 
 **Bash**
 
 ```
-# 赋予执行权限并运行编译脚本
-chmod +x build.sh
-./build.sh
+bash build.sh rk3568
+bash build.sh rk3588
 ```
 
 **编译产物：**
-编译成功后，将在项目根目录生成 `install` 文件夹，包含：
+不带目标参数时默认 RK3568。工具链默认路径定义在仓库的 `platforms/` 下，可用环境变量
+`RK3568_CMAKE_TOOLCHAIN_ROOT` 或 `RK3588_SDK_ROOT` 覆盖。两平台编译缓存相互隔离。
 
-* 静态库文件：`libdma_buffer_pool_lib.a`
+编译成功后，将在模块目录生成 `install/rk3568/` 或 `install/rk3588/`，包含：
+
+* 静态库文件：`lib/libdma_buffer_pool_lib.a`、`lib/liballocator_obj.a`
 * 相关的头文件。
+* `dma_pool_logic_test`：使用模拟分配器测试内存池行为。
+* `dma_pool_smoke`：使用实际内核 DMA Heap 的板端测试，不需要相机、RGA 或 NPU。
+
+**板端验证：** 将对应平台的安装目录复制到开发板，进入该目录执行：
+
+```bash
+uname -m
+ls -l /dev/dma_heap/
+chmod +x dma_pool_logic_test dma_pool_smoke
+./dma_pool_logic_test
+./dma_pool_smoke /dev/dma_heap/system-uncached-dma32
+```
+
+两个测试均需输出 `PASS:` 且退出状态为 0。实际 DMA 测试覆盖相机 YUV422、
+640×640 RGB888、NV12 缓冲区的读写、缓存同步、池耗尽/复用、映射释放、FD 回收、
+分配失败处理。它不证明 RGA 或 NPU 与该缓冲区的互操作性，这将在后续模块验证。
 
 ## ⚙️ CMake 引入说明 (作为子模块)
 
@@ -55,7 +73,7 @@ chmod +x build.sh
 # 在顶层 CMakeLists.txt 中：
 
 # 1. 引入 dma-buffer-pool 目录
-add_subdirectory(path/to/dma-buffer-pool)
+add_subdirectory(path/to/dma_buffer_pool)
 
 # 2. 将其链接到您的业务模块或可执行文件
 add_executable(my_vision_app main.cpp)
@@ -73,7 +91,7 @@ target_link_libraries(my_vision_app PUBLIC dma_buffer_pool_lib)
 **C++**
 
 ```
-#include "dma-buffer-pool.h"
+#include "dma_buffer_pool.h"
 #include <iostream>
 
 DmaBufferPool yoloPool;
