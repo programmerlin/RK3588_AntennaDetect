@@ -3,6 +3,8 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <termios.h>
+#include <sys/stat.h>
+#include <cmath>
 #include <cstring>
 #include <cstdio>
 #include <cerrno>
@@ -37,17 +39,27 @@ bool ModbusComm::open()
     }
 
     // O_RDWR: 读写; O_NOCTTY: 不作为控制终端; O_NDELAY: 非阻塞
-    fd_ = ::open(device_.c_str(), O_RDWR | O_NOCTTY | O_NDELAY);
+    fd_ = ::open(device_.c_str(), O_RDWR | O_NOCTTY | O_NDELAY | O_CLOEXEC);
     if (fd_ < 0) {
         fprintf(stderr, "[ModbusComm] 无法打开串口 %s: %s\n",
                 device_.c_str(), strerror(errno));
         return false;
     }
 
+    struct stat info{};
+    if (fstat(fd_, &info) != 0 || !S_ISCHR(info.st_mode) || !isatty(fd_)) {
+        fprintf(stderr, "[ModbusComm] Device is not a serial terminal\n");
+        ::close(fd_);
+        fd_ = -1;
+        return false;
+    }
+
     // 清除非阻塞标志, 设为阻塞模式
     int flags = fcntl(fd_, F_GETFL, 0);
-    if (flags >= 0) {
-        fcntl(fd_, F_SETFL, flags & ~O_NONBLOCK);
+    if (flags < 0 || fcntl(fd_, F_SETFL, flags & ~O_NONBLOCK) < 0) {
+        ::close(fd_);
+        fd_ = -1;
+        return false;
     }
 
     if (!configureSerial()) {
@@ -95,12 +107,12 @@ bool ModbusComm::configureSerial()
         case 57600:  speed = B57600;  break;
         case 115200: speed = B115200; break;
         default:
-            fprintf(stderr, "[ModbusComm] 不支持的波特率: %d, 使用 9600\n", baud_);
-            speed = B9600;
-            break;
+            fprintf(stderr, "[ModbusComm] 不支持的波特率: %d\n", baud_);
+            return false;
     }
-    cfsetispeed(&tty, speed);
-    cfsetospeed(&tty, speed);
+    cfmakeraw(&tty);
+    if (cfsetispeed(&tty, speed) != 0 || cfsetospeed(&tty, speed) != 0)
+        return false;
 
     // ======== 数据位 8 + 无校验 + 1 停止位 ========
     tty.c_cflag &= ~PARENB;        // 无校验
@@ -121,7 +133,7 @@ bool ModbusComm::configureSerial()
     // ======== 输出模式: raw ========
     tty.c_oflag &= ~OPOST;
 
-    // ======== 超时: 0.5s 字节间, 1.0s 总超时 ========
+    // ======== 读取等待: 0.5s (当前发送接口不读取设备应答) ========
     tty.c_cc[VMIN]  = 0;
     tty.c_cc[VTIME] = 5;   // 0.5s (单位 0.1s)
 
@@ -132,7 +144,8 @@ bool ModbusComm::configureSerial()
     }
 
     // 清空缓冲区
-    tcflush(fd_, TCIOFLUSH);
+    if (tcflush(fd_, TCIOFLUSH) != 0)
+        return false;
 
     return true;
 }
@@ -198,7 +211,10 @@ bool ModbusComm::sendWriteFrame(uint8_t slaveAddr, uint16_t regAddr, uint16_t va
     }
 
     // 等待数据真正从硬件发出
-    tcdrain(fd_);
+    if (tcdrain(fd_) != 0) {
+        fprintf(stderr, "[ModbusComm] tcdrain failed: %s\n", strerror(errno));
+        return false;
+    }
 
     // 调试: 打印发送的帧
     printf("[ModbusComm] TX [%02X %02X %02X %02X %02X %02X %02X %02X] "
@@ -221,6 +237,10 @@ bool ModbusComm::writeVoltage(int channel, float voltage)
         return false;
     }
 
+    if (!std::isfinite(voltage)) {
+        fprintf(stderr, "[ModbusComm] Invalid voltage value\n");
+        return false;
+    }
     if (voltage < 0.0f) voltage = 0.0f;
     if (voltage > 14.0f) voltage = 14.0f;
 
@@ -234,6 +254,9 @@ bool ModbusComm::writeAllVoltages(float v1, float v2, float v3, float v4)
 {
     bool ok = true;
     float voltages[4] = {v1, v2, v3, v4};
+    for (float voltage : voltages)
+        if (!std::isfinite(voltage))
+            return false;
 
     for (int i = 0; i < 4; i++) {
         if (!writeVoltage(i, voltages[i])) {

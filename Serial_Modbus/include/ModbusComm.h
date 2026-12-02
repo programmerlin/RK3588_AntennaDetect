@@ -64,6 +64,10 @@ public:
      */
     explicit ModbusComm(const std::string& device, int baud = DEFAULT_BAUD);
     ~ModbusComm();
+    ModbusComm(const ModbusComm&) = delete;
+    ModbusComm& operator=(const ModbusComm&) = delete;
+    ModbusComm(ModbusComm&&) = delete;
+    ModbusComm& operator=(ModbusComm&&) = delete;
 
     /**
      * @brief 打开串口并配置参数 (9600-8-N-1)
