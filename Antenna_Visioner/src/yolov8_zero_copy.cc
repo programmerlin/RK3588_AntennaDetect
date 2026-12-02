@@ -22,6 +22,9 @@
 #include "common.h"
 #include "file_utils.h"
 #include "image_utils.h"
+#if defined(RKNN_INPUT_DMA32)
+#include "dma_alloc.h"
+#endif
 
 static void dump_tensor_attr(rknn_tensor_attr *attr) {
     char dims[128] = {0};
@@ -76,7 +79,19 @@ static bool init_tensors(rknn_app_context_t* app_ctx) {
         return false;
     native_input.type = RKNN_TENSOR_UINT8;
     dump_tensor_attr(&native_input);
+#if defined(RKNN_INPUT_DMA32)
+    // RK3588 的颜色填充硬件要求兼容 32 bit DMA 地址。
+    app_ctx->input_dma_fd = -1;
+    if (dma_buf_alloc(DMA_HEAP_DMA32_UNCACHE_PATCH, native_input.size_with_stride,
+                      &app_ctx->input_dma_fd, &app_ctx->input_dma_addr) != 0)
+        return false;
+    app_ctx->input_dma_size = native_input.size_with_stride;
+    app_ctx->input_mems[0] = rknn_create_mem_from_fd(context, app_ctx->input_dma_fd,
+        app_ctx->input_dma_addr, app_ctx->input_dma_size, 0);
+    printf("RKNN input: external DMA32 buffer\n");
+#else
     app_ctx->input_mems[0] = rknn_create_mem(context, native_input.size_with_stride);
+#endif
     if (!app_ctx->input_mems[0] ||
         rknn_set_io_mem(context, app_ctx->input_mems[0], &native_input) != RKNN_SUCC)
         return false;
@@ -191,6 +206,10 @@ int release_yolov8_model(rknn_app_context_t *app_ctx) {
         if (rknn_destroy(app_ctx->rknn_ctx) != RKNN_SUCC)
             result = -1;
     }
+#if defined(RKNN_INPUT_DMA32)
+    if (app_ctx->input_dma_addr)
+        dma_buf_free(app_ctx->input_dma_size, &app_ctx->input_dma_fd, app_ctx->input_dma_addr);
+#endif
     free(app_ctx->input_attrs);
     free(app_ctx->output_attrs);
     free(app_ctx->input_native_attrs);
@@ -225,6 +244,11 @@ int inference_yolov8_model(rknn_app_context_t *app_ctx, image_buffer_t *img,
     dst_img.size = app_ctx->input_mems[0]->size;
     dst_img.fd = app_ctx->input_mems[0]->fd;
     dst_img.virt_addr = (unsigned char*)app_ctx->input_mems[0]->virt_addr;
+#if defined(RKNN_INPUT_DMA32)
+    dst_img.fd = app_ctx->input_dma_fd;
+    dst_img.virt_addr = static_cast<unsigned char*>(app_ctx->input_dma_addr);
+    dst_img.size = app_ctx->input_dma_size;
+#endif
 
     if ((dst_img.virt_addr == NULL && dst_img.fd <= 0) ||
         get_image_size(&dst_img) <= 0 || get_image_size(&dst_img) > dst_img.size) {

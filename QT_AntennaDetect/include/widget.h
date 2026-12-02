@@ -16,8 +16,8 @@
 #include <opencv2/imgproc/imgproc.hpp>
 
 // Antenna_Visioner 头文件
-#include "../Antenna_Visioner/include/Antenna_Visioner.h"
-#include "../USB_HikCamera/include/HikCamera.h"
+#include "Antenna_Visioner.h"
+#include "HikCamera.h"
 
 // ResMLP 残差多层感知机 (CPU 推理)
 #include "ResMLP.h"
@@ -36,6 +36,8 @@ class Widget : public QWidget   //继承自 QWidget（QT中自带的写好的窗
 public:
     explicit Widget(QWidget *parent = nullptr);
     ~Widget();
+    bool runSmoke(bool cameraMode, const QString& screenshotPath);
+    bool runVideoSmoke();
 
 private slots:
     // 原有功能保留
@@ -93,6 +95,11 @@ protected:
     bool modelLoaded;              // 模型是否已加载
     QString modelPath;             // 模型文件路径
     QString labelPath;             // 标签文件路径
+    QString samplePath_;
+    int cameraIndex_ = 0;
+    int cameraFrames_ = 0;
+    int cameraInferenceOk_ = 0;
+    int cameraInferenceFailed_ = 0;
 
     // 视频文件检测相关成员
     cv::VideoCapture* videoCapture_;  // OpenCV 视频捕获对象
@@ -100,10 +107,13 @@ protected:
     bool videoPlaying_;               // 视频是否正在播放
     int videoTotalFrames_;            // 视频总帧数
     int videoCurrentFrame_;           // 当前播放帧号
+    int videoProcessed_ = 0;
+    int videoInferenceFailed_ = 0;
 
     // 初始化方法
     void initComponents();
     bool loadYOLOModel();
+    void updateModelState();
 
     // YOLO检测方法
     void performYOLODetection(const cv::Mat& image);
@@ -125,10 +135,6 @@ protected:
     resmlp::ResMLP resMLP_;              // 残差 MLP 模型实例
     bool resMLPLoaded_;                  // 模型是否加载成功
 
-    // Modbus 串口通信 (RS232 → 电源)
-    modbus::ModbusComm* modbusComm_;     // Modbus 通信实例
-    bool modbusOpened_;                  // Modbus 串口是否已打开
-
     // 图像处理方法
     bool loadImage(const QString& filePath);
     void displayImage(const cv::Mat& image);
@@ -136,10 +142,11 @@ protected:
     cv::Mat convertToQtFormat(const cv::Mat& image);
 
     // 相机方法
-    void startCamera();
+    bool startCamera();
     void stopCamera();
 
     // 视频方法
+    bool startVideoPlayback(const QString& path);
     void stopVideoPlayback();
 
     // UI 更新方法

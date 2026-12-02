@@ -33,6 +33,7 @@ export LD_LIBRARY_PATH="$PWD/lib:$PWD/lib/ThirdParty${LD_LIBRARY_PATH:+:$LD_LIBR
   按图像尺寸和 16 像素 stride 对齐复用，不再把任意 Mat 与不匹配的 fd 混用。
 - BGR→RGB 写入私有 DMA 后完成缓存同步，RGA 硬件 Letterbox 直接写入 RKNN 输入内存，沿用阶段 3 的 NPU 零拷贝接口。
   这不等于整个采集链路完全零拷贝（相机到 OpenCV 显示仍保留复制）。
+- Qt 集成回归后，RK3588 的 RKNN 输入改用 DMA32 外部分配并绑定，兼容 RGA2 地址限制；RK3568 沿用 Runtime 内部分配。
 
 输出的 `visioner_static.jpg`、`visioner_camera.jpg` 仅为板端本地验收预览，不纳入 Git。
 

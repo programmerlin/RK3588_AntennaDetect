@@ -42,6 +42,9 @@ typedef struct {
     rknn_tensor_mem* output_mems[9];
     rknn_tensor_attr* input_native_attrs;
     rknn_tensor_attr* output_native_attrs;
+    int input_dma_fd;
+    void* input_dma_addr;
+    uint32_t input_dma_size;
 #endif
     int model_channel;  //����ͼ�����ɫͨ��������1��ʾ��ɫ��3��ʾ��ɫ��
     int model_width;

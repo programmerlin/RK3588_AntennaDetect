@@ -8,6 +8,11 @@
 #include <QElapsedTimer>
 #include <QResizeEvent>
 #include <QApplication>
+#include <QDir>
+#include <QSettings>
+#include <QEventLoop>
+#include <QScreen>
+#include <QTemporaryDir>
 
 Widget::Widget(QWidget *parent) :
     QWidget(parent),
@@ -25,13 +30,21 @@ Widget::Widget(QWidget *parent) :
     videoPlaying_(false),
     videoTotalFrames_(0),
     videoCurrentFrame_(0),
-    modbusComm_(nullptr),
-    modbusOpened_(false)
+    resMLPLoaded_(false)
 {
     ui->setupUi(this);
+    ui->titleLabel->setText(ui->titleLabel->text() + " | 外部设备离线");
 
-    // 固定窗口大小为 1024x600
-    setFixedSize(1024, 600);
+    const QDir appDir(QApplication::applicationDirPath());
+    QSettings settings(appDir.filePath("qt-device.ini"), QSettings::IniFormat);
+    const int configuredWidth = settings.value("display/width", 1024).toInt();
+    const int configuredHeight = settings.value("display/height", 600).toInt();
+    setFixedSize(configuredWidth > 0 ? configuredWidth : 1024,
+                 configuredHeight > 0 ? configuredHeight : 600);
+    cameraIndex_ = qMax(0, settings.value("camera/index", 0).toInt());
+    modelPath = appDir.filePath(settings.value("models/yolo", "yolov8_model/best.rknn").toString());
+    labelPath = appDir.filePath(settings.value("models/labels", "yolov8_model/antenna.txt").toString());
+    samplePath_ = appDir.filePath(settings.value("models/sample", "yolov8_model/antenna.jpg").toString());
 
     // 设置初始状态
     ui->stopBtn->setEnabled(false);
@@ -41,26 +54,7 @@ Widget::Widget(QWidget *parent) :
     ui->yoloDetectMiniBtn->setEnabled(false);
     ui->loadVideoBtn->setEnabled(false);
 
-    // --- 连接按钮信号 --- 
-    //QObject::connect(sender, &SenderClass::signalName, 
-    //             receiver, &ReceiverClass::slotName);
-    connect(ui->startBtn, &QPushButton::clicked, this, &Widget::on_startBtn_clicked);
-    connect(ui->stopBtn, &QPushButton::clicked, this, &Widget::on_stopBtn_clicked);
-    connect(ui->loadImageBtn, &QPushButton::clicked, this, &Widget::on_loadImageBtn_clicked);
-    connect(ui->saveImageBtn, &QPushButton::clicked, this, &Widget::on_saveImageBtn_clicked);
-    connect(ui->processImageBtn, &QPushButton::clicked, this, &Widget::on_processImageBtn_clicked);
-
-    // YOLO 按钮信号 (主工具栏)
-    connect(ui->loadModelBtn, &QPushButton::clicked, this, &Widget::on_loadModelBtn_clicked);
-    connect(ui->yoloDetectBtn, &QPushButton::clicked, this, &Widget::on_yoloDetectBtn_clicked);
-    // 右侧面板快捷按钮 (loadModelMiniBtn, yoloDetectMiniBtn) 的 clicked 信号
-    // 已在 .ui 文件的 <connections> 中关联到对应的槽函数
-
-    // --- 连接图像处理控件 ---
-    // 注意: grayscaleCheck, blurCheck, edgeCheck 的 toggled 信号已在 .ui 的
-    // <connections> 中关联到 applyFilters() 槽, 此处不再重复连接
-    connect(ui->brightnessSlider, &QSlider::valueChanged, this, &Widget::adjustBrightness);
-    connect(ui->contrastSlider, &QSlider::valueChanged, this, &Widget::adjustContrast);
+    // setupUi 已连接命名槽及 .ui 中显式声明的信号，避免重复执行。
 
     // 设置滑块范围
     ui->brightnessSlider->setRange(-100, 100);
@@ -99,57 +93,25 @@ Widget::Widget(QWidget *parent) :
     videoTimer_->setInterval(33); // ~30fps
     connect(videoTimer_, &QTimer::timeout, this, &Widget::processVideoFrame);
 
-    // 初始化真实世界坐标转换（标定数据）
-    initCoordinateTransform();
+    // 此阶段没有真实试验台标定，不使用历史物理坐标矩阵。
+    homographyMatrix_.release();
 
     // 初始化 ResMLP 模型（加载权重）
     resMLPLoaded_ = false;
-    QString resMLPWeightPath = QApplication::applicationDirPath() + "/model/ResMLP.weights";
+    const QString resMLPWeightPath = appDir.filePath(settings.value("models/resmlp", "model/ResMLP.weights").toString());
     if (resMLP_.load(resMLPWeightPath.toStdString())) {
         resMLPLoaded_ = true;
         qDebug() << "[ResMLP] 模型加载成功:" << resMLPWeightPath;
-        ui->statusLabel->setText("就绪 - 模型已加载, ResMLP 就绪");
     } else {
-        // 备用路径: 源码目录下的模型文件
-        resMLPWeightPath = QApplication::applicationDirPath() + "/../ResMLP/model/ResMLP.weights";
-        if (resMLP_.load(resMLPWeightPath.toStdString())) {
-            resMLPLoaded_ = true;
-            qDebug() << "[ResMLP] 模型加载成功:" << resMLPWeightPath;
-            ui->statusLabel->setText("就绪 - 模型已加载, ResMLP 就绪");
-        } else {
-            qWarning() << "[ResMLP] 模型加载失败，电压计算功能不可用:"
-                       << QApplication::applicationDirPath() + "/model/ResMLP.weights";
-            // 不阻塞启动，电压计算将在检测时不可用
-        }
+        qWarning() << "[ResMLP] 模型加载失败:" << resMLPWeightPath;
     }
 
-    // 初始化 Modbus 串口通信 (RS232 → 电源)
-    // 依次尝试: USB转串口线 → CDC ACM → 板载UART
-    modbusOpened_ = false;
-    const char* devicePaths[] = {
-        "/dev/ttyUSB0",   // 通用 USB转RS232 (PL2303/CH341/FTDI 等)
-        "/dev/ttyACM0",   // CDC ACM 类 USB转串口 (CH343 等)
-        "/dev/ttyS4",     // 板载 UART4
-    };
-    const char* deviceUsed = nullptr;
-
-    for (const char* dev : devicePaths) {
-        modbusComm_ = new modbus::ModbusComm(dev);
-        if (modbusComm_->open()) {
-            modbusOpened_ = true;
-            deviceUsed = dev;
-            qDebug() << "[Modbus] 串口初始化成功, 设备:" << dev << "@ 9600-8-N-1";
-            break;
-        }
-        modbusComm_->close();
-        delete modbusComm_;
-        modbusComm_ = nullptr;
-    }
-
-    if (!modbusOpened_) {
-        qWarning() << "[Modbus] 串口初始化失败，电压输出功能不可用:"
-                   << "/dev/ttyUSB0, /dev/ttyACM0, /dev/ttyS4 均无法打开";
-    }
+    // 物理输出独立于图像处理，本阶段应用完全不打开实际串口。
+    qInfo() << "[Platform] device output offline; physical calibration unverified";
+    if (QFileInfo::exists(modelPath) && QFileInfo::exists(labelPath))
+        modelLoaded = loadYOLOModel();
+    updateModelState();
+    updateStatus(modelLoaded ? "就绪 - YOLO 模型已加载 | 外部设备离线" : "就绪 - 请加载 YOLO 模型 | 外部设备离线");
 }
 
 Widget::~Widget()
@@ -159,13 +121,6 @@ Widget::~Widget()
     if (videoTimer_) {
         delete videoTimer_;
         videoTimer_ = nullptr;
-    }
-
-    // 关闭 Modbus 串口
-    if (modbusComm_) {
-        modbusComm_->close();
-        delete modbusComm_;
-        modbusComm_ = nullptr;
     }
 
     // 停止定时器
@@ -199,7 +154,7 @@ void Widget::on_loadModelBtn_clicked()
     QString selectedModelPath = QFileDialog::getOpenFileName(
         this,
         "选择 YOLO 模型文件",
-        "",
+        QFileInfo(modelPath).absolutePath(),
         "RKNN 模型 (*.rknn);;所有文件 (*)"
     );
 
@@ -228,12 +183,10 @@ void Widget::on_loadModelBtn_clicked()
     // 处理界面事件，让状态标签刷新
     QApplication::processEvents();
 
-    // 加载模型 (内部会创建 camera 对象并初始化)
+    // 静态模型加载不依赖相机连接。
     if (loadYOLOModel()) {
         modelLoaded = true;
-        ui->yoloDetectBtn->setEnabled(true);
-        ui->yoloDetectMiniBtn->setEnabled(true);
-        updateButtonsState();
+        updateModelState();
 
         // 更新模型状态指示
         ui->modelStatusLabel->setText("模型已加载");
@@ -254,6 +207,7 @@ void Widget::on_loadModelBtn_clicked()
         );
     } else {
         modelLoaded = false;
+        updateModelState();
         updateStatus("模型加载失败！");
         QMessageBox::warning(this, "模型加载失败",
             "无法加载YOLO模型，请检查:\n"
@@ -276,31 +230,29 @@ bool Widget::loadYOLOModel()
             visioner = nullptr;
         }
 
-        // 创建相机对象 (但先不初始化)
-        if (!camera) {
-            camera = new HikCamera(0);
-        }
-
         visioner = new Antenna_Visioner(
             modelPath.toStdString(),
             labelPath.toStdString(),
             640,
             640,
-            camera
+            nullptr
         );
 
-        // init_system(): 加载模型 + 分配DMA缓冲区 + 初始化相机(只注册回调不启动取流)
-        bool ret = visioner->init_system();
-        if (ret) {
-            // 暂停管线(已分配DMA池但未取流), 等点击"开始检测"才启动
-            camera->stop_grabbing();
+        if (!visioner->init_system()) {
+            delete visioner;
+            visioner = nullptr;
+            return false;
         }
-        return ret;
+        return true;
     } catch (const std::exception& e) {
         qDebug() << "loadYOLOModel exception:" << e.what();
+        delete visioner;
+        visioner = nullptr;
         return false;
     } catch (...) {
         qDebug() << "loadYOLOModel unknown exception";
+        delete visioner;
+        visioner = nullptr;
         return false;
     }
 }
@@ -308,6 +260,15 @@ bool Widget::loadYOLOModel()
 // ============================================================
 //  YOLO 检测
 // ============================================================
+
+void Widget::updateModelState()
+{
+    ui->modelStatusLabel->setText(modelLoaded ? "模型已加载" : "模型未加载");
+    ui->modelStatusIcon->setStyleSheet(modelLoaded
+        ? "QLabel { background-color: #27ae60; border-radius: 8px; }"
+        : "QLabel { background-color: #e74c3c; border-radius: 8px; }");
+    updateButtonsState();
+}
 
 void Widget::on_yoloDetectBtn_clicked()
 {
@@ -364,9 +325,9 @@ void Widget::performYOLODetection(const cv::Mat& image)
     } else {
         // 检测失败或未检测到目标, 显示原图
         displayImage(detectImage);
-        updateStatus("YOLO检测未检测到目标");
-        ui->detectResultLabel->setText("未检测到目标");
-        ui->resultsTextEdit->setText("YOLO检测完成\n未检测到目标");
+        updateStatus("YOLO 推理失败");
+        ui->detectResultLabel->setText("推理失败");
+        ui->resultsTextEdit->setText("YOLO 推理失败，请检查模型与图像");
     }
 }
 
@@ -446,7 +407,7 @@ void Widget::displayYOLOResults(int srcW, int srcH)
                          << "电压(V):" << v[0] << v[1] << v[2] << v[3];
             }
         } else {
-            detail += QString("  真实坐标: (转换失败)\n");
+            detail += QString("  真实坐标: 未标定（离线）\n");
         }
         detail += "\n";
     }
@@ -605,11 +566,6 @@ bool Widget::computeVoltages(float worldX, float worldY, float voltages[4])
         voltages[i] = result[i];
     }
 
-    // 通过 Modbus 串口发送电压到下位机电源
-    if (modbusOpened_ && modbusComm_) {
-        modbusComm_->writeAllVoltages(voltages[0], voltages[1],
-                                       voltages[2], voltages[3]);
-    }
 
     return true;
 }
@@ -626,11 +582,6 @@ void Widget::on_loadVideoBtn_clicked()
         return;
     }
 
-    // 如果已有视频在播放，先停止
-    if (videoPlaying_) {
-        stopVideoPlayback();
-    }
-
     // 选择视频文件
     QString videoPath = QFileDialog::getOpenFileName(
         this,
@@ -643,6 +594,16 @@ void Widget::on_loadVideoBtn_clicked()
         return;
     }
 
+    if (!startVideoPlayback(videoPath))
+        QMessageBox::warning(this, "视频加载失败", "无法打开视频文件，请检查格式或路径。");
+}
+
+bool Widget::startVideoPlayback(const QString& videoPath)
+{
+    if (!modelLoaded || !visioner || videoPath.isEmpty())
+        return false;
+    stopVideoPlayback();
+
     // 如果相机正在检测，先停止
     if (isDetecting) {
         stopCamera();
@@ -653,22 +614,18 @@ void Widget::on_loadVideoBtn_clicked()
     // 打开视频文件
     videoCapture_ = new cv::VideoCapture(videoPath.toStdString());
     if (!videoCapture_->isOpened()) {
-        QMessageBox::warning(this, "视频加载失败",
-            "无法打开视频文件，请检查:\n"
-            "1. 文件格式是否支持\n"
-            "2. 文件路径是否包含中文或特殊字符\n"
-            "3. 视频编码是否为 H.264 或 MJPEG");
         delete videoCapture_;
         videoCapture_ = nullptr;
-        return;
+        return false;
     }
 
     // 读取视频信息
     videoTotalFrames_ = (int)videoCapture_->get(cv::CAP_PROP_FRAME_COUNT);
     double fps = videoCapture_->get(cv::CAP_PROP_FPS);
-    videoTimer_->setInterval(fps > 0 ? (int)(1000.0 / fps) : 33);
+    videoTimer_->setInterval(fps > 0 ? qMax(1, (int)(1000.0 / fps)) : 33);
 
     videoCurrentFrame_ = 0;
+    videoProcessed_ = videoInferenceFailed_ = 0;
     videoPlaying_ = true;
 
     // 更新按钮状态
@@ -680,13 +637,14 @@ void Widget::on_loadVideoBtn_clicked()
     ui->loadModelMiniBtn->setEnabled(false);
     ui->startBtn->setEnabled(false);
 
-    ui->statusLabel->setText(QString("视频已加载: %1 (共%2帧, %.1f fps) - 正在播放...")
+    ui->statusLabel->setText(QString("视频已加载: %1 (共%2帧, %3 fps) - 正在播放...")
         .arg(QFileInfo(videoPath).fileName())
         .arg(videoTotalFrames_)
-        .arg(fps));
+        .arg(fps, 0, 'f', 1));
 
     // 启动视频定时器
     videoTimer_->start();
+    return true;
 }
 
 void Widget::processVideoFrame()
@@ -702,8 +660,7 @@ void Widget::processVideoFrame()
 
     if (!readOk || frame.empty()) {
         // 视频播放完毕
-        videoPlaying_ = false;
-        videoTimer_->stop();
+        stopVideoPlayback();
         ui->statusLabel->setText("视频播放完毕");
         ui->loadVideoBtn->setEnabled(true);
         ui->startBtn->setEnabled(true);
@@ -721,9 +678,13 @@ void Widget::processVideoFrame()
     detectionResults.clear();
     cv::Mat detectImage = frame.clone();
     bool success = visioner->detect_once(detectImage, detectionResults);
+    ++videoProcessed_;
+    if (!success)
+        ++videoInferenceFailed_;
 
     // 显示图像
     displayImage(detectImage);
+    originalImage = frame.clone();
     processedImage = detectImage.clone();
     imageLoaded = true;
 
@@ -801,7 +762,8 @@ void Widget::processVideoFrame()
 
         ui->resultsTextEdit->setText(detail);
     } else {
-        ui->detectResultLabel->setText("未检测到目标");
+        ui->detectResultLabel->setText(success ? "未检测到目标" : "推理失败");
+        ui->resultsTextEdit->setText(success ? "视频推理完成\n未检测到目标" : "视频推理失败");
     }
 
     // 更新状态栏进度
@@ -833,55 +795,32 @@ void Widget::stopVideoPlayback()
 //  相机控制
 // ============================================================
 
-void Widget::startCamera()
+bool Widget::startCamera()
 {
-    if (isDetecting) return;
-
-    if (modelLoaded && visioner && camera) {
-        // 模型已加载: visioner->init_system() 已初始化并打开了相机
-        // 启动取流管线（RGA线程 + SDK取流）
-        if (!camera->start_grabbing()) {
-            QMessageBox::warning(this, "相机错误", "无法启动相机取流！");
-            updateStatus("相机启动失败");
-            return;
-        }
-        isDetecting = true;
-        cameraTimer->start();
-        updateStatus("相机已启动，实时检测中...");
-        return;
-    }
-
-    // 未加载模型: 手动初始化并打开相机（纯预览模式）
-    updateStatus("正在初始化相机...");
-    QApplication::processEvents();
+    if (isDetecting) return true;
 
     if (!camera) {
-        camera = new HikCamera(0);
+        updateStatus("正在初始化相机...");
+        camera = new HikCamera(cameraIndex_);
+        camera->open_grab_callback();
+        if (!camera->Camera_Init() || !camera->Camera_Open()) {
+            delete camera;
+            camera = nullptr;
+            updateStatus("相机初始化或打开失败");
+            return false;
+        }
     }
 
-    // 如果尚未初始化，执行完整初始化流程
-    if (!camera->Camera_Init()) {
-        QMessageBox::warning(this, "相机错误", "相机初始化失败！请检查相机连接。");
-        updateStatus("相机初始化失败");
-        return;
-    }
-
-    camera->open_grab_callback();  // 启用回调+RGA模式
-    if (!camera->Camera_Open()) {
-        QMessageBox::warning(this, "相机错误", "无法打开相机设备！");
-        updateStatus("相机打开失败");
-        return;
-    }
-
-    // 启动取流
-    if (camera->start_grabbing()) {
-        isDetecting = true;
-        cameraTimer->start();
-        updateStatus("相机已启动");
-    } else {
-        QMessageBox::warning(this, "相机错误", "无法启动相机取流！");
+    if (!camera->start_grabbing()) {
+        delete camera;
+        camera = nullptr;
         updateStatus("相机启动失败");
+        return false;
     }
+    isDetecting = true;
+    cameraTimer->start();
+    updateStatus(modelLoaded ? "相机已启动，实时检测中（外部设备离线）" : "相机已启动，预览中");
+    return true;
 }
 
 void Widget::stopCamera()
@@ -910,6 +849,7 @@ void Widget::processCameraFrame()
     // 从RGA转换队列获取最新帧（已由硬件转换为RGB888格式）
     if (camera->get_converted_frame(frame, 100)) {
         if (frame.empty()) return;
+        ++cameraFrames_;
 
         debugCounter = 0; // 取到帧，重置计数器
 
@@ -921,14 +861,22 @@ void Widget::processCameraFrame()
 
         // 如果模型已加载，执行自动 YOLO 检测
         if (modelLoaded && visioner) {
-            // 将帧数据拷贝到NPU可访问的DMA缓冲区，实现零拷贝推理
-            cv::Mat rgaMat = visioner->get_rga_mat();
+            // BGR 工作 Mat；推理输入 DMA 由 Antenna_Visioner 管理。
+            cv::Mat& rgaMat = visioner->get_rga_mat();
             frame.copyTo(rgaMat);
 
             detectionResults.clear();
 
             // detect_once 内部会绘制检测框，同时填充 detectionResults（含 box[4] 坐标）
-            visioner->detect_once(rgaMat, detectionResults);
+            if (!visioner->detect_once(rgaMat, detectionResults)) {
+                ++cameraInferenceFailed_;
+                processedImage = frame.clone();
+                displayImage(processedImage);
+                ui->detectResultLabel->setText("推理失败");
+                ui->resultsTextEdit->setText("实时推理失败");
+                return;
+            }
+            ++cameraInferenceOk_;
 
             displayImage(rgaMat);
             processedImage = rgaMat.clone();
@@ -1014,6 +962,7 @@ void Widget::processCameraFrame()
                 ui->resultsTextEdit->setText(detail);
             } else {
                 ui->detectResultLabel->setText("未检测到目标");
+                ui->resultsTextEdit->setText("实时推理完成\n未检测到目标");
             }
         } else {
             // 纯相机预览模式
@@ -1040,7 +989,10 @@ void Widget::on_startBtn_clicked()
         stopVideoPlayback();
     }
 
-    startCamera();
+    if (!startCamera()) {
+        QMessageBox::warning(this, "相机错误", "无法启动相机，请检查连接。");
+        return;
+    }
 
     ui->startBtn->setEnabled(false);//设置相应按钮状态（可用/禁用）
     ui->stopBtn->setEnabled(true);
@@ -1244,17 +1196,11 @@ void Widget::applyFilters()
 void Widget::updateBrightnessValue(int value)
 {
     ui->brightnessValueLabel->setText(QString::number(value));
-    if (imageLoaded) {
-        applyFilters();
-    }
 }
 
 void Widget::updateContrastValue(int value)
 {
     ui->contrastValueLabel->setText(QString::number(value));
-    if (imageLoaded) {
-        applyFilters();
-    }
 }
 
 // ============================================================
@@ -1270,10 +1216,16 @@ void Widget::displayImage(const cv::Mat& image)
     }
 
     cv::Mat rgbImage;
-    if (image.channels() == 3) {
+    if (image.type() == CV_8UC3) {
         cv::cvtColor(image, rgbImage, cv::COLOR_BGR2RGB);
+    } else if (image.type() == CV_8UC1) {
+        cv::cvtColor(image, rgbImage, cv::COLOR_GRAY2RGB);
+    } else if (image.type() == CV_8UC4) {
+        cv::cvtColor(image, rgbImage, cv::COLOR_BGRA2RGB);
     } else {
-        rgbImage = image;
+        ui->imageLabel->clear();
+        ui->imageLabel->setText("不支持的图像格式");
+        return;
     }
 
     QImage qImage(
@@ -1357,10 +1309,8 @@ void Widget::updateButtonsState()
     ui->contrastSlider->setEnabled(hasImage);
 
     // YOLO检测按钮仅在模型已加载且有图片时启用
-    if (modelLoaded && hasImage) {
-        ui->yoloDetectBtn->setEnabled(true);
-        ui->yoloDetectMiniBtn->setEnabled(true);
-    }
+    ui->yoloDetectBtn->setEnabled(modelLoaded && hasImage);
+    ui->yoloDetectMiniBtn->setEnabled(modelLoaded && hasImage);
 
     // 视频加载按钮: 模型已加载且视频未在播放时启用
     ui->loadVideoBtn->setEnabled(modelLoaded && !videoPlaying_);
@@ -1415,4 +1365,92 @@ void Widget::initComponents()
     // 组件初始化 - 在需要时由具体功能触发初始化
     // 相机在 loadYOLOModel() 或 startCamera() 中延迟初始化
     // YOLO 模型在 loadYOLOModel() 中初始化
+}
+
+bool Widget::runSmoke(bool cameraMode, const QString& screenshotPath)
+{
+    const auto* screen = QApplication::primaryScreen();
+    qInfo() << "[Qt smoke] platform" << QApplication::platformName()
+            << "screen" << (screen ? screen->geometry().size() : QSize())
+            << "widget" << size();
+    if (!modelLoaded || !visioner || !resMLPLoaded_ || !homographyMatrix_.empty())
+        return false;
+
+    if (!cameraMode) {
+        if (camera || !QFileInfo::exists(samplePath_) || !loadImage(samplePath_))
+            return false;
+        if (!ui->yoloDetectBtn->isEnabled())
+            return false;
+        ui->yoloDetectBtn->click();
+        if (detectionResults.size() != 1 || detectionResults.front().className != "antenna" ||
+            detectionResults.front().prop < BOX_THRESH || processedImage.empty())
+            return false;
+        qInfo() << "PASS: Qt sample image inference and display"
+                << "detections" << detectionResults.size() << "confidence" << detectionResults.front().prop;
+    } else {
+        for (int round = 0; round < 2; ++round) {
+            cameraFrames_ = cameraInferenceOk_ = cameraInferenceFailed_ = 0;
+            if (!startCamera())
+                return false;
+            const auto before = camera->stats();
+            QEventLoop loop;
+            QTimer::singleShot(5000, &loop, &QEventLoop::quit);
+            loop.exec();
+            on_stopBtn_clicked();
+            const auto after = camera->stats();
+            qInfo() << "QT_CAMERA_ROUND" << round + 1 << "frames" << cameraFrames_
+                    << "inference_ok" << cameraInferenceOk_ << "inference_failed" << cameraInferenceFailed_;
+            if (cameraFrames_ < 5 || cameraInferenceOk_ != cameraFrames_ || cameraInferenceFailed_ ||
+                before.invalid != after.invalid || before.cpuConverted != after.cpuConverted ||
+                before.conversionFailed != after.conversionFailed || !camera->yoloTaskQueue.empty() ||
+                processedImage.empty())
+                return false;
+        }
+        qInfo() << "PASS: Qt camera timer, image display, NPU inference and restart";
+    }
+
+    QApplication::processEvents();
+    return screenshotPath.isEmpty() || grab().save(screenshotPath, "PNG");
+}
+
+bool Widget::runVideoSmoke()
+{
+    if (!modelLoaded || !visioner || !resMLPLoaded_ || camera || !homographyMatrix_.empty())
+        return false;
+    QTemporaryDir fixture;
+    if (!fixture.isValid())
+        return false;
+    cv::Mat sample = cv::imread(samplePath_.toStdString(), cv::IMREAD_COLOR);
+    if (sample.empty())
+        return false;
+    cv::resize(sample, sample, cv::Size(640, 480));
+    const QString path = fixture.filePath("sample.avi");
+    cv::VideoWriter writer(path.toStdString(), cv::VideoWriter::fourcc('M', 'J', 'P', 'G'),
+                           10.0, sample.size());
+    if (!writer.isOpened())
+        return false;
+    for (int i = 0; i < 8; ++i)
+        writer.write(sample);
+    writer.release();
+    if (!startVideoPlayback(path))
+        return false;
+
+    QEventLoop loop;
+    QTimer poll;
+    poll.setInterval(50);
+    connect(&poll, &QTimer::timeout, &loop, [&]() {
+        if (!videoPlaying_)
+            loop.quit();
+    });
+    QTimer::singleShot(5000, &loop, &QEventLoop::quit);
+    poll.start();
+    loop.exec();
+    const bool complete = !videoPlaying_ && !videoCapture_ && videoProcessed_ == 8 &&
+                          videoInferenceFailed_ == 0 && !processedImage.empty();
+    if (videoPlaying_)
+        stopVideoPlayback();
+    qInfo() << "QT_VIDEO" << "frames" << videoProcessed_ << "inference_failed" << videoInferenceFailed_;
+    if (complete)
+        qInfo() << "PASS: Qt local MJPEG video inference and EOF cleanup";
+    return complete;
 }

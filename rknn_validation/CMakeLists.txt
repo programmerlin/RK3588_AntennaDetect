@@ -23,6 +23,9 @@ add_executable(antenna_static_test
     ../Antenna_Visioner/src/postprocess.cc
 )
 target_compile_definitions(antenna_static_test PRIVATE ZERO_COPY)
+if(TARGET_SOC STREQUAL "rk3588")
+    target_compile_definitions(antenna_static_test PRIVATE RKNN_INPUT_DMA32)
+endif()
 target_include_directories(antenna_static_test PRIVATE
     "${RKNN_ROOT}/include"
     "../Antenna_Visioner/include"

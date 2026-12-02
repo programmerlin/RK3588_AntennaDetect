@@ -30,6 +30,9 @@ endif()
 add_library(Antenna_Visioner_lib STATIC
     src/Antenna_visioner.cpp src/postprocess.cc src/yolov8_zero_copy.cc)
 target_compile_definitions(Antenna_Visioner_lib PUBLIC ZERO_COPY)
+if(TARGET_SOC STREQUAL "rk3588")
+    target_compile_definitions(Antenna_Visioner_lib PRIVATE RKNN_INPUT_DMA32)
+endif()
 target_include_directories(Antenna_Visioner_lib PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
     "${RKNN_ROOT}/include"

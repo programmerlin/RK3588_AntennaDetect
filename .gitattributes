@@ -6,3 +6,5 @@
 /Antenna_Visioner/build.sh text eol=lf
 /ResMLP/build.sh text eol=lf
 /Serial_Modbus/build.sh text eol=lf
+/QT_AntennaDetect/build.sh text eol=lf
+/QT_AntennaDetect/run.sh text eol=lf
