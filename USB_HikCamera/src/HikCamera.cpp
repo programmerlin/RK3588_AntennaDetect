@@ -123,7 +123,7 @@ bool HikCamera::Camera_Init()
     return true;
 }
 
-bool HikCamera::Camera_Open()
+bool HikCamera::Camera_Open(unsigned int binning)
 {
     int nRet = MV_OK;
 
@@ -229,14 +229,13 @@ bool HikCamera::Camera_Open()
         printf("[Config] Set TriggerMode to Off success!\n");
     }
 
-    //设置Binning（2x2）来降低分辨率和提高帧率，适合YOLO实时检测的需求
-    nRet = MV_CC_SetEnumValue(deviceHandle_, "BinningHorizontal", 2);
+    nRet = MV_CC_SetEnumValue(deviceHandle_, "BinningHorizontal", binning);
     if (MV_OK != nRet)    {
         printf("[Warning] Set BinningHorizontal fail! nRet [%x]\n", nRet);
         return failOpen();
     }
     
-    nRet = MV_CC_SetEnumValue(deviceHandle_, "BinningVertical", 2);
+    nRet = MV_CC_SetEnumValue(deviceHandle_, "BinningVertical", binning);
     if (MV_OK != nRet)    {
         printf("[Warning] Set BinningVertical fail! nRet [%x]\n", nRet);
         return failOpen();

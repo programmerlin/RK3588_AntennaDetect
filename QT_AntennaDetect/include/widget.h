@@ -97,6 +97,7 @@ protected:
     QString labelPath;             // 标签文件路径
     QString samplePath_;
     int cameraIndex_ = 0;
+    unsigned int cameraBinning_ = 2;
     int cameraFrames_ = 0;
     int cameraInferenceOk_ = 0;
     int cameraInferenceFailed_ = 0;

@@ -42,6 +42,8 @@ Widget::Widget(QWidget *parent) :
     setFixedSize(configuredWidth > 0 ? configuredWidth : 1024,
                  configuredHeight > 0 ? configuredHeight : 600);
     cameraIndex_ = qMax(0, settings.value("camera/index", 0).toInt());
+    const unsigned int configuredBinning = settings.value("camera/binning", 2).toUInt();
+    cameraBinning_ = configuredBinning > 0 ? configuredBinning : 2;
     modelPath = appDir.filePath(settings.value("models/yolo", "yolov8_model/best.rknn").toString());
     labelPath = appDir.filePath(settings.value("models/labels", "yolov8_model/antenna.txt").toString());
     samplePath_ = appDir.filePath(settings.value("models/sample", "yolov8_model/antenna.jpg").toString());
@@ -85,7 +87,10 @@ Widget::Widget(QWidget *parent) :
 
     // 初始化相机定时器（用于实时检测）
     cameraTimer = new QTimer(this);
-    cameraTimer->setInterval(100); // ~10fps
+    const int configuredInterval = settings.value("camera/poll_interval_ms", 100).toInt();
+    cameraTimer->setInterval(configuredInterval > 0 ? configuredInterval : 100);
+    if (cameraTimer->interval() < 100)
+        cameraTimer->setTimerType(Qt::PreciseTimer);
     connect(cameraTimer, &QTimer::timeout, this, &Widget::processCameraFrame);
 
     // 初始化视频定时器（用于视频文件检测）
@@ -803,7 +808,7 @@ bool Widget::startCamera()
         updateStatus("正在初始化相机...");
         camera = new HikCamera(cameraIndex_);
         camera->open_grab_callback();
-        if (!camera->Camera_Init() || !camera->Camera_Open()) {
+        if (!camera->Camera_Init() || !camera->Camera_Open(cameraBinning_)) {
             delete camera;
             camera = nullptr;
             updateStatus("相机初始化或打开失败");
@@ -847,7 +852,7 @@ void Widget::processCameraFrame()
 
     cv::Mat frame;
     // 从RGA转换队列获取最新帧（已由硬件转换为RGB888格式）
-    if (camera->get_converted_frame(frame, 100)) {
+    if (camera->get_converted_frame(frame, 0)) {
         if (frame.empty()) return;
         ++cameraFrames_;
 
@@ -971,8 +976,7 @@ void Widget::processCameraFrame()
         }
     } else {
         // 未取到帧：每隔约2秒打印一次（仅调试用）
-        debugCounter++;
-        if (debugCounter % 20 == 1) {
+        if (++debugCounter % qMax(1, 2000 / cameraTimer->interval()) == 0) {
             printf("[processCameraFrame] No frame available for ~2s\n");
         }
     }

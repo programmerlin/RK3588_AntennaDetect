@@ -66,9 +66,10 @@ public:
 
     /*
         * @brief: 打开设备并准备开始采集
+        * @param binning: 水平和垂直像素合并倍率
         * @return: 打开成功返回true，失败返回false
     */
-    bool Camera_Open();
+    bool Camera_Open(unsigned int binning = 2);
 
     /*
         * @brief: 获取图像数据，通常需要在内部采集线程中调用
