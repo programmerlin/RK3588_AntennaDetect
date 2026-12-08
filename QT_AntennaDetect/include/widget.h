@@ -38,6 +38,7 @@ public:
     ~Widget();
     bool runSmoke(bool cameraMode, const QString& screenshotPath);
     bool runVideoSmoke();
+    bool runCameraBenchmark();
 
 private slots:
     // 原有功能保留
@@ -76,6 +77,7 @@ private:
 protected:
     // 重写resizeEvent以处理窗口大小变化
     void resizeEvent(QResizeEvent *event) override;
+    bool eventFilter(QObject *watched, QEvent *event) override;
 
     // OpenCV 相关成员
     cv::Mat originalImage;    // 原始图像
@@ -103,6 +105,10 @@ protected:
     int cameraFrames_ = 0;
     int cameraInferenceOk_ = 0;
     int cameraInferenceFailed_ = 0;
+    bool cameraBenchmarkActive_ = false;
+    int cameraDisplaySubmitted_ = 0;
+    int cameraDisplayPainted_ = 0;
+    int cameraLastPaintedSubmission_ = 0;
 
     // 视频文件检测相关成员
     cv::VideoCapture* videoCapture_;  // OpenCV 视频捕获对象
@@ -141,6 +147,7 @@ protected:
     // 图像处理方法
     bool loadImage(const QString& filePath);
     void displayImage(const cv::Mat& image);
+    void displayCameraResults(const QString& summary, const QString& detail);
     void updateImageInfo();
     cv::Mat convertToQtFormat(const cv::Mat& image);
 

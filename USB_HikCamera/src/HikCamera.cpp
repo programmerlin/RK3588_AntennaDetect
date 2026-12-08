@@ -354,6 +354,7 @@ bool HikCamera::get_converted_frame(cv::Mat& rgbImage, unsigned int timeoutMs)
     while (yoloTaskQueue.try_pop(temp)) {
         yoloPool.release_buffer(latest);  // 释放旧帧
         latest = temp;                     // 更新为较新的帧
+        ++skipped_;
     }
 
     if (!latest || !latest->virtAddr) {
@@ -817,5 +818,5 @@ void __stdcall HikCamera::image_callback_ex2(MV_FRAME_OUT* pstFrame, void *pUser
 HikCameraStats HikCamera::stats() const
 {
     return {received_.load(), invalid_.load(), dropped_.load(),
-            hardwareConverted_.load(), cpuConverted_.load(), conversionFailed_.load()};
+            hardwareConverted_.load(), cpuConverted_.load(), conversionFailed_.load(), skipped_.load()};
 }

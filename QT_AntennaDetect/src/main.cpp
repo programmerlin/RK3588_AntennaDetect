@@ -27,7 +27,11 @@ int main(int argc, char *argv[])
         w.show();
 
     const QStringList args = a.arguments();
-    if (args.contains("--smoke-static") || args.contains("--smoke-camera") || args.contains("--smoke-video")) {
+    if (args.contains("--benchmark-camera")) {
+        QTimer::singleShot(100, &w, [&]() {
+            a.exit(w.runCameraBenchmark() ? EXIT_SUCCESS : EXIT_FAILURE);
+        });
+    } else if (args.contains("--smoke-static") || args.contains("--smoke-camera") || args.contains("--smoke-video")) {
         const bool cameraMode = args.contains("--smoke-camera");
         const bool videoMode = args.contains("--smoke-video");
         QTimer::singleShot(100, &w, [&]() {

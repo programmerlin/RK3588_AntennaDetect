@@ -6,6 +6,7 @@
 #include <QFileInfo>
 #include <QDebug>
 #include <QElapsedTimer>
+#include <QEvent>
 #include <QResizeEvent>
 #include <QApplication>
 #include <QDir>
@@ -883,8 +884,7 @@ void Widget::processCameraFrame()
                 ++cameraInferenceFailed_;
                 processedImage = frame.clone();
                 displayImage(processedImage);
-                ui->detectResultLabel->setText("推理失败");
-                ui->resultsTextEdit->setText("实时推理失败");
+                displayCameraResults("推理失败", "实时推理失败");
                 return;
             }
             ++cameraInferenceOk_;
@@ -923,21 +923,13 @@ void Widget::processCameraFrame()
                                       .arg(voltages[2], 0, 'f', 2)
                                       .arg(voltages[3], 0, 'f', 2);
 
-                    // 调试输出: 天线坐标及四路电压值
-                    qDebug() << "[检测结果]"
-                             << "类别:" << QString::fromStdString(first.className)
-                             << "置信度:" << (first.prop * 100) << "%"
-                             << "图像坐标:" << cx << "," << cy
-                             << "真实坐标(mm):" << worldX << "," << worldY
-                             << "电压(V):" << voltages[0] << voltages[1] << voltages[2] << voltages[3];
                 }
 
-                ui->detectResultLabel->setText(
-                    QString("%1 %2%3%4")
-                        .arg(QString::fromStdString(first.className))
-                        .arg(first.prop * 100, 0, 'f', 1)
-                        .arg(coordInfo)
-                        .arg(voltageInfo));
+                const QString summary = QString("%1 %2%3%4")
+                    .arg(QString::fromStdString(first.className))
+                    .arg(first.prop * 100, 0, 'f', 1)
+                    .arg(coordInfo)
+                    .arg(voltageInfo);
 
                 // 在结果文本框中也显示详细信息（第一个目标）
                 QString detail = QString("实时检测结果 — %1\n"
@@ -970,10 +962,9 @@ void Widget::processCameraFrame()
                     detail += QString("\n... 还有 %1 个目标\n").arg(detectionResults.size() - 1);
                 }
 
-                ui->resultsTextEdit->setText(detail);
+                displayCameraResults(summary, detail);
             } else {
-                ui->detectResultLabel->setText("未检测到目标");
-                ui->resultsTextEdit->setText("实时推理完成\n未检测到目标");
+                displayCameraResults("未检测到目标", "实时推理完成\n未检测到目标");
             }
         } else {
             // 纯相机预览模式
@@ -1217,6 +1208,14 @@ void Widget::updateContrastValue(int value)
 //  图像显示
 // ============================================================
 
+void Widget::displayCameraResults(const QString& summary, const QString& detail)
+{
+    if (ui->detectResultLabel->text() != summary)
+        ui->detectResultLabel->setText(summary);
+    if (ui->resultsTextEdit->toPlainText() != detail)
+        ui->resultsTextEdit->setPlainText(detail);
+}
+
 void Widget::displayImage(const cv::Mat& image)
 {
     if (image.empty()) {
@@ -1273,6 +1272,18 @@ void Widget::displayImage(const cv::Mat& image)
     }
 
     ui->imageLabel->setPixmap(pixmap);
+    if (cameraBenchmarkActive_)
+        ++cameraDisplaySubmitted_;
+}
+
+bool Widget::eventFilter(QObject *watched, QEvent *event)
+{
+    if (watched == ui->imageLabel && event->type() == QEvent::Paint &&
+        cameraLastPaintedSubmission_ != cameraDisplaySubmitted_) {
+        ++cameraDisplayPainted_;
+        cameraLastPaintedSubmission_ = cameraDisplaySubmitted_;
+    }
+    return QWidget::eventFilter(watched, event);
 }
 
 void Widget::updateImageInfo()
@@ -1421,6 +1432,54 @@ bool Widget::runSmoke(bool cameraMode, const QString& screenshotPath)
 
     QApplication::processEvents();
     return screenshotPath.isEmpty() || grab().save(screenshotPath, "PNG");
+}
+
+bool Widget::runCameraBenchmark()
+{
+    if (!modelLoaded || !startCamera())
+        return false;
+
+    QEventLoop warmup;
+    QTimer::singleShot(3000, &warmup, &QEventLoop::quit);
+    warmup.exec();
+
+    cameraFrames_ = cameraInferenceOk_ = cameraInferenceFailed_ = 0;
+    cameraDisplaySubmitted_ = cameraDisplayPainted_ = cameraLastPaintedSubmission_ = 0;
+    const auto before = camera->stats();
+    ui->imageLabel->installEventFilter(this);
+    cameraBenchmarkActive_ = true;
+
+    QEventLoop loop;
+    QElapsedTimer elapsed;
+    elapsed.start();
+    QTimer::singleShot(30000, Qt::PreciseTimer, &loop, &QEventLoop::quit);
+    loop.exec();
+    const double seconds = elapsed.nsecsElapsed() / 1e9;
+    const auto after = camera->stats();
+
+    cameraBenchmarkActive_ = false;
+    ui->imageLabel->removeEventFilter(this);
+    stopCamera();
+
+    qInfo() << "CAMERA_BENCHMARK"
+            << "platform" << QApplication::platformName()
+            << "seconds" << seconds << "poll_ms" << cameraTimer->interval()
+            << "received" << after.received - before.received
+            << "rga" << after.hardwareConverted - before.hardwareConverted
+            << "cpu_resize" << after.cpuConverted - before.cpuConverted
+            << "skipped" << after.skipped - before.skipped
+            << "pool_dropped" << after.dropped - before.dropped
+            << "invalid" << after.invalid - before.invalid
+            << "conversion_failed" << after.conversionFailed - before.conversionFailed
+            << "inference" << cameraInferenceOk_
+            << "inference_failed" << cameraInferenceFailed_
+            << "detection_fps" << cameraInferenceOk_ / seconds
+            << "submitted" << cameraDisplaySubmitted_
+            << "painted" << cameraDisplayPainted_
+            << "display_fps" << cameraDisplayPainted_ / seconds;
+    return cameraInferenceOk_ > 0 && cameraDisplayPainted_ > 0 &&
+           cameraInferenceFailed_ == 0 && after.invalid == before.invalid &&
+           after.conversionFailed == before.conversionFailed;
 }
 
 bool Widget::runVideoSmoke()

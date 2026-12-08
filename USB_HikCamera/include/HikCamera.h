@@ -37,6 +37,7 @@ struct HikCameraStats {
     uint64_t hardwareConverted;
     uint64_t cpuConverted;
     uint64_t conversionFailed;
+    uint64_t skipped;
 };
 
 class HikCamera
@@ -177,6 +178,7 @@ private:
     std::atomic<uint64_t> received_{0};
     std::atomic<uint64_t> invalid_{0};
     std::atomic<uint64_t> dropped_{0};
+    std::atomic<uint64_t> skipped_{0};
     std::atomic<uint64_t> hardwareConverted_{0};
     std::atomic<uint64_t> cpuConverted_{0};
     std::atomic<uint64_t> conversionFailed_{0};
