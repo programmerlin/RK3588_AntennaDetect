@@ -44,6 +44,12 @@ Widget::Widget(QWidget *parent) :
     cameraIndex_ = qMax(0, settings.value("camera/index", 0).toInt());
     const unsigned int configuredBinning = settings.value("camera/binning", 2).toUInt();
     cameraBinning_ = configuredBinning > 0 ? configuredBinning : 2;
+    const QString pixelFormat = settings.value("camera/pixel_format", "yuyv422").toString().trimmed().toLower();
+    if (pixelFormat == "bayergr8")
+        cameraPixelFormat_ = PixelType_Gvsp_BayerGR8;
+    else if (pixelFormat != "yuyv422")
+        qWarning() << "Unsupported camera pixel format" << pixelFormat << "using YUYV422";
+    cameraExposureUs_ = settings.value("camera/exposure_us", 0.0).toFloat();
     modelPath = appDir.filePath(settings.value("models/yolo", "yolov8_model/best.rknn").toString());
     labelPath = appDir.filePath(settings.value("models/labels", "yolov8_model/antenna.txt").toString());
     samplePath_ = appDir.filePath(settings.value("models/sample", "yolov8_model/antenna.jpg").toString());
@@ -808,7 +814,7 @@ bool Widget::startCamera()
         updateStatus("正在初始化相机...");
         camera = new HikCamera(cameraIndex_);
         camera->open_grab_callback();
-        if (!camera->Camera_Init() || !camera->Camera_Open(cameraBinning_)) {
+        if (!camera->Camera_Init() || !camera->Camera_Open(cameraBinning_, cameraPixelFormat_, cameraExposureUs_)) {
             delete camera;
             camera = nullptr;
             updateStatus("相机初始化或打开失败");

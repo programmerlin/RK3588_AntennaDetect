@@ -3,6 +3,7 @@
 #include <unistd.h>
 #include <stdlib.h>
 #include <thread>
+#include <cmath>
 #include <limits>
 #include <stdexcept>
 #include "HikCamera.h"
@@ -28,6 +29,20 @@ void releaseSdk()
     std::lock_guard<std::mutex> lock(sdkMutex);
     if (--sdkUsers == 0)
         MV_CC_Finalize();
+}
+
+bool demosaicBayerGR8(unsigned char* data, int width, int height, void* rgbData)
+{
+    try {
+        const cv::Mat raw(height, width, CV_8UC1, data);
+        cv::Mat rgb(height, width, CV_8UC3, rgbData);
+        // OpenCV 3.4.5 的旧枚举名对应从左上角 GR/BG 排列转 RGB。
+        cv::cvtColor(raw, rgb, cv::COLOR_BayerGB2RGB);
+        return rgb.data == rgbData;
+    } catch (const cv::Exception& error) {
+        fprintf(stderr, "BayerGR8 demosaic failed: %s\n", error.what());
+        return false;
+    }
 }
 }
 
@@ -123,7 +138,7 @@ bool HikCamera::Camera_Init()
     return true;
 }
 
-bool HikCamera::Camera_Open(unsigned int binning)
+bool HikCamera::Camera_Open(unsigned int binning, MvGvspPixelType pixelFormat, float exposureUs)
 {
     int nRet = MV_OK;
 
@@ -134,6 +149,16 @@ bool HikCamera::Camera_Open(unsigned int binning)
 
     if (cameraStatus_ != CameraStatus::INITED) {
         printf("Camera needs to be initialled.\n");
+        return false;
+    }
+
+    const bool isBayer = pixelFormat == PixelType_Gvsp_BayerGR8;
+    if (!isBayer && pixelFormat != PixelType_Gvsp_YUV422_YUYV_Packed) {
+        fprintf(stderr, "Unsupported camera pixel format 0x%x\n", static_cast<unsigned int>(pixelFormat));
+        return false;
+    }
+    if (!std::isfinite(exposureUs) || exposureUs < 0.0f) {
+        fprintf(stderr, "Invalid camera exposure time\n");
         return false;
     }
 
@@ -152,24 +177,20 @@ bool HikCamera::Camera_Open(unsigned int binning)
         return false;
     };
 
-    /*设置设备像素格式*/
-    //设置图像像素格式为YUV422_YUYV_Packed格式
-    nRet = MV_CC_SetEnumValue(deviceHandle_, "PixelFormat", PixelType_Gvsp_YUV422_YUYV_Packed);
+    const char* formatName = isBayer ? "BayerGR8" : "YUV422_YUYV_Packed";
+    nRet = MV_CC_SetEnumValue(deviceHandle_, "PixelFormat", pixelFormat);
     if (MV_OK != nRet)
     {
-        printf("Set PixelFormat fail! nRet [%x]\n", nRet);
+        printf("Set PixelFormat to %s failed! nRet [%x]\n", formatName, nRet);
         return failOpen();
     }
-    else
-    {
-        printf("[Config] Set PixelFormat to YUV422_YUYV_Packed success!\n");
-    }
-    MVCC_ENUMVALUE pixelFormat{};
-    if (MV_CC_GetEnumValue(deviceHandle_, "PixelFormat", &pixelFormat) != MV_OK ||
-        pixelFormat.nCurValue != PixelType_Gvsp_YUV422_YUYV_Packed) {
-        printf("Camera did not confirm YUYV422 pixel format\n");
+    MVCC_ENUMVALUE actualFormat{};
+    if (MV_CC_GetEnumValue(deviceHandle_, "PixelFormat", &actualFormat) != MV_OK ||
+        actualFormat.nCurValue != static_cast<unsigned int>(pixelFormat)) {
+        printf("Camera did not confirm %s pixel format\n", formatName);
         return failOpen();
     }
+    printf("[Config] Set PixelFormat to %s success!\n", formatName);
 
     //设置自动增益
     nRet = MV_CC_SetEnumValue(deviceHandle_, "GainAuto", 2);//设置自动增益，2表示Continuous（持续自动增益）
@@ -192,10 +213,16 @@ bool HikCamera::Camera_Open(unsigned int binning)
         printf("[Config] Set GainAuto to true success!\n");
     }
 
-    //设置自动曝光
-    nRet = MV_CC_SetEnumValue(deviceHandle_, "ExposureAuto", 2);//设置自动曝光模式，2表示Continuous（持续自动曝光）
-    if(MV_OK != nRet)
-    {
+    if (exposureUs > 0.0f) {
+        nRet = MV_CC_SetEnumValue(deviceHandle_, "ExposureAuto", 0);
+        if (nRet == MV_OK)
+            nRet = MV_CC_SetFloatValue(deviceHandle_, "ExposureTime", exposureUs);
+        if (nRet != MV_OK) {
+            printf("Set manual ExposureTime to %.1f us failed! nRet [%x]\n", exposureUs, nRet);
+            return failOpen();
+        }
+        printf("[Config] Set manual ExposureTime to %.1f us\n", exposureUs);
+    } else if (MV_CC_SetEnumValue(deviceHandle_, "ExposureAuto", 2) != MV_OK) {
         printf("[Warning] Set ExposureAuto fail! , trying manual exposure 50000...\n");
         nRet = MV_CC_SetEnumValue(deviceHandle_, "ExposureAuto", 0);//关闭自动曝光
         if (MV_OK != nRet) {
@@ -208,9 +235,7 @@ bool HikCamera::Camera_Open(unsigned int binning)
                 printf("[Config] Set manual ExposureTime to 50000us success.\n");
             }
         }
-    }
-    else
-    {
+    } else {
         printf("[Config] Set ExposureAuto success!\n");
     }
 
@@ -270,10 +295,10 @@ bool HikCamera::Camera_Open(unsigned int binning)
         return failOpen();
     }
     printf("Image Real Width = %d, Height = %d.\n", stWidth.nCurValue, stHeight.nCurValue);
-    const uint64_t expectedPayload = uint64_t(stWidth.nCurValue) * stHeight.nCurValue * 2;
-    if (!expectedPayload || stWidth.nCurValue % 2 || expectedPayload != nPayloadSize_ ||
+    const uint64_t expectedPayload = uint64_t(stWidth.nCurValue) * stHeight.nCurValue * (isBayer ? 1 : 2);
+    if (!expectedPayload || (!isBayer && stWidth.nCurValue % 2) || expectedPayload != nPayloadSize_ ||
         expectedPayload > uint64_t(std::numeric_limits<int>::max())) {
-        printf("Unsupported YUYV frame size/payload\n");
+        printf("Unsupported %s frame size/payload\n", formatName);
         return failOpen();
     }
 
@@ -291,7 +316,8 @@ bool HikCamera::Camera_Open(unsigned int binning)
 
     // 注册图像回调函数和预分配DMA内存池（仅回调模式）
     if(openGrabCallback_){
-        if(!sourcePool.alloc_pool(4, stWidth.nCurValue, stHeight.nCurValue, BufferFormat::YUV422)) return failOpen();
+        const BufferFormat sourceFormat = isBayer ? BufferFormat::RGB888 : BufferFormat::YUV422;
+        if (!sourcePool.alloc_pool(4, stWidth.nCurValue, stHeight.nCurValue, sourceFormat)) return failOpen();
         if(!yoloPool.alloc_pool(4, 640, 640, BufferFormat::RGB888)) return failOpen();
 
         // 注意: RGA线程在 start_grabbing() 中启动, 此处仅注册回调
@@ -302,6 +328,7 @@ bool HikCamera::Camera_Open(unsigned int binning)
         }
     }
 
+    pixelFormat_ = pixelFormat;
     cameraStatus_ = CameraStatus::OPENED;   //强制设置枚举为打开状态
     printf("[Camera_Open] Camera ready (grabbing not started yet)\n");
     return true;
@@ -373,9 +400,10 @@ bool HikCamera::Image_Get(cv::Mat& img, unsigned int nMsec)
     }
     printf("Get One Frame: Width[%d], Height[%d], FrameNum[%d]\n",
     stImageInfo_.nWidth, stImageInfo_.nHeight, stImageInfo_.nFrameNum);
-    if (stImageInfo_.enPixelType != PixelType_Gvsp_YUV422_YUYV_Packed ||
+    const unsigned int bytesPerPixel = pixelFormat_ == PixelType_Gvsp_BayerGR8 ? 1 : 2;
+    if (stImageInfo_.enPixelType != pixelFormat_ ||
         stImageInfo_.nFrameLen != nPayloadSize_ ||
-        uint64_t(stImageInfo_.nWidth) * stImageInfo_.nHeight * 2 != nPayloadSize_) {
+        uint64_t(stImageInfo_.nWidth) * stImageInfo_.nHeight * bytesPerPixel != nPayloadSize_) {
         printf("Unexpected synchronous camera frame format or size\n");
         return false;
     }
@@ -392,6 +420,9 @@ bool HikCamera::convert_to_mat(MV_FRAME_OUT_INFO_EX& stImageInfo, std::unique_pt
     }
     
     dstImage.create(stImageInfo.nHeight, stImageInfo.nWidth, CV_8UC3);
+    if (stImageInfo.enPixelType == PixelType_Gvsp_BayerGR8)
+        return demosaicBayerGR8(pData.get(), stImageInfo.nWidth, stImageInfo.nHeight, dstImage.data);
+
     unsigned int RGBDataSize = stImageInfo.nWidth * stImageInfo.nHeight * 3; // RGB888格式每个像素3字节
 
     // 调用SDK提供的像素格式转换函数，将YUYV格式转换为RGB888格式，转换后的数据直接存储在dstImage的内存中，避免了额外的内存拷贝，提高效率 
@@ -576,15 +607,14 @@ void HikCamera::rga_dispatch_thread_func()
             DmaBuffer_t* dstBuffer = yoloPool.get_buffer(); //从YOLO内存池中获取一块空闲的目标DMA Buffer用于存储RGA转换后的RGB图像，注意这里没有等待机制，如果池中没有可用的Buffer了，就直接丢弃当前帧的数据，避免了阻塞RGA线程和占用过多内存资源的风险
             if (dstBuffer != nullptr) {
                 auto start_time = std::chrono::high_resolution_clock::now();
-                //  调用RGA硬件加速的函数将YUYV格式的源图像转换为RGB888格式的目标图像，转换后的数据直接存储在dstBuffer指向的内存中，避免了额外的内存拷贝，提高效率
-                bool rgaSuccess = rga_YUV422_to_RGB888(srcBuffer, dstBuffer);
+                const bool rgaSuccess = rga_letterbox(srcBuffer, dstBuffer);
                 if (rgaSuccess) {
                     ++hardwareConverted_;
                     yoloTaskQueue.push(dstBuffer); //将转换后的RGB图像放入YOLO任务队列，等待引擎推理
                 } else {
                     printf("[RGA] Hardware conversion FAILED, trying CPU fallback...\n");
                     fflush(stdout);
-                    // CPU fallback: SDK软件YUYV→RGB + OpenCV letterbox缩放
+                    // Bayer 输入已是 RGB，YUYV 输入先交给 SDK 转换。
                     bool sourceCpu = false;
                     bool targetCpu = false;
                     try {
@@ -592,51 +622,46 @@ void HikCamera::rga_dispatch_thread_func()
                         targetCpu = dma_sync_device_to_cpu(dstBuffer->dmaFd) == 0;
                         if (!sourceCpu || !targetCpu)
                             throw std::runtime_error("DMA CPU sync failed");
-                        int fullRgbSize = srcBuffer->width * srcBuffer->height * 3;
-                        std::vector<uint8_t> fullRgb(fullRgbSize);
-
-                        MV_CC_PIXEL_CONVERT_PARAM_EX stConvertParam = {0};
-                        stConvertParam.nWidth = srcBuffer->width;
-                        stConvertParam.nHeight = srcBuffer->height;
-                        stConvertParam.pSrcData = (unsigned char*)srcBuffer->virtAddr;
-                        stConvertParam.nSrcDataLen = srcBuffer->bufferSize;
-                        stConvertParam.enSrcPixelType = PixelType_Gvsp_YUV422_YUYV_Packed;
-                        stConvertParam.enDstPixelType = PixelType_Gvsp_RGB8_Packed;
-                        stConvertParam.pDstBuffer = fullRgb.data();
-                        stConvertParam.nDstBufferSize = fullRgbSize;
-
-                        int nRet = MV_CC_ConvertPixelTypeEx(deviceHandle_, &stConvertParam);
-                        if (MV_OK == nRet) {
-                            // Letterbox resize to dstBuffer dimensions
-                            cv::Mat fullRgbMat(srcBuffer->height, srcBuffer->width, CV_8UC3, fullRgb.data());
-                            cv::Mat dstMat(dstBuffer->height, dstBuffer->width, CV_8UC3, dstBuffer->virtAddr);
-                            dstMat = cv::Scalar(114, 114, 114);
-
-                            float scale = std::min((float)dstBuffer->width / srcBuffer->width,
-                                                    (float)dstBuffer->height / srcBuffer->height);
-                            int new_w = static_cast<int>(srcBuffer->width * scale) & ~3;
-                            int new_h = static_cast<int>(srcBuffer->height * scale) & ~1;
-                            int offset_x = ((dstBuffer->width - new_w) / 2) & ~1;
-                            int offset_y = ((dstBuffer->height - new_h) / 2) & ~1;
-
-                            cv::Mat resized;
-                            cv::resize(fullRgbMat, resized, cv::Size(new_w, new_h));
-                            resized.copyTo(dstMat(cv::Rect(offset_x, offset_y, new_w, new_h)));
-
-                            int srcSync = dma_sync_cpu_to_device(srcBuffer->dmaFd);
-                            int dstSync = dma_sync_cpu_to_device(dstBuffer->dmaFd);
-                            sourceCpu = targetCpu = false;
-                            if (srcSync || dstSync)
-                                throw std::runtime_error("DMA sync END failed");
-                            ++cpuConverted_;
-                            yoloTaskQueue.push(dstBuffer);
+                        cv::Mat fullRgb;
+                        if (pixelFormat_ == PixelType_Gvsp_BayerGR8) {
+                            fullRgb = cv::Mat(srcBuffer->height, srcBuffer->width, CV_8UC3, srcBuffer->virtAddr);
                         } else {
-                            printf("[CPU Fallback] SDK conversion failed! nRet [0x%x]\n", nRet);
-                            if (sourceCpu) dma_sync_cpu_to_device(srcBuffer->dmaFd);
-                            if (targetCpu) dma_sync_cpu_to_device(dstBuffer->dmaFd);
-                            ++conversionFailed_;
-                            yoloPool.release_buffer(dstBuffer);
+                            fullRgb.create(srcBuffer->height, srcBuffer->width, CV_8UC3);
+                            MV_CC_PIXEL_CONVERT_PARAM_EX conversion{};
+                            conversion.nWidth = srcBuffer->width;
+                            conversion.nHeight = srcBuffer->height;
+                            conversion.pSrcData = static_cast<unsigned char*>(srcBuffer->virtAddr);
+                            conversion.nSrcDataLen = srcBuffer->bufferSize;
+                            conversion.enSrcPixelType = pixelFormat_;
+                            conversion.enDstPixelType = PixelType_Gvsp_RGB8_Packed;
+                            conversion.pDstBuffer = fullRgb.data;
+                            conversion.nDstBufferSize = static_cast<unsigned int>(fullRgb.total() * fullRgb.elemSize());
+                            const int result = MV_CC_ConvertPixelTypeEx(deviceHandle_, &conversion);
+                            if (result != MV_OK) {
+                                printf("[CPU Fallback] SDK conversion failed! nRet [%x]\n", result);
+                                throw std::runtime_error("SDK pixel conversion failed");
+                            }
                         }
+
+                        cv::Mat dstMat(dstBuffer->height, dstBuffer->width, CV_8UC3, dstBuffer->virtAddr);
+                        dstMat = cv::Scalar(114, 114, 114);
+                        const float scale = std::min(static_cast<float>(dstBuffer->width) / srcBuffer->width,
+                                                     static_cast<float>(dstBuffer->height) / srcBuffer->height);
+                        const int newWidth = static_cast<int>(srcBuffer->width * scale) & ~3;
+                        const int newHeight = static_cast<int>(srcBuffer->height * scale) & ~1;
+                        const int offsetX = ((dstBuffer->width - newWidth) / 2) & ~1;
+                        const int offsetY = ((dstBuffer->height - newHeight) / 2) & ~1;
+                        cv::Mat resized;
+                        cv::resize(fullRgb, resized, cv::Size(newWidth, newHeight));
+                        resized.copyTo(dstMat(cv::Rect(offsetX, offsetY, newWidth, newHeight)));
+
+                        const int srcSync = dma_sync_cpu_to_device(srcBuffer->dmaFd);
+                        const int dstSync = dma_sync_cpu_to_device(dstBuffer->dmaFd);
+                        sourceCpu = targetCpu = false;
+                        if (srcSync || dstSync)
+                            throw std::runtime_error("DMA sync END failed");
+                        ++cpuConverted_;
+                        yoloTaskQueue.push(dstBuffer);
                     } catch (const std::exception& e) {
                         printf("CPU fallback exception: %s\n", e.what());
                         if (sourceCpu) dma_sync_cpu_to_device(srcBuffer->dmaFd);
@@ -658,7 +683,7 @@ void HikCamera::rga_dispatch_thread_func()
 }
 
 /*RGA格式转换*/
-bool HikCamera::rga_YUV422_to_RGB888(DmaBuffer_t* srcBuf, DmaBuffer_t* dstBuf)
+bool HikCamera::rga_letterbox(DmaBuffer_t* srcBuf, DmaBuffer_t* dstBuf)
 {
     if (!srcBuf || srcBuf->dmaFd <= 0 || !dstBuf || dstBuf->dmaFd <= 0) {
         std::cerr << "[RGA Error] Invalid DMA fd!" << std::endl;
@@ -673,8 +698,8 @@ bool HikCamera::rga_YUV422_to_RGB888(DmaBuffer_t* srcBuf, DmaBuffer_t* dstBuf)
     rga_buffer_handle_t rga_handle_dst = 0;
 
     /* 格式定义 */
-    int srcFmt = RK_FORMAT_YUYV_422; 
-    int dstFmt = RK_FORMAT_RGB_888;
+    const int srcFmt = pixelFormat_ == PixelType_Gvsp_BayerGR8 ? RK_FORMAT_RGB_888 : RK_FORMAT_YUYV_422;
+    const int dstFmt = RK_FORMAT_RGB_888;
 
     /* 1. DMA Fd RGA Handle */
     im_handle_param_t in_param = { static_cast<uint32_t>(srcBuf->width),
@@ -750,7 +775,7 @@ void __stdcall HikCamera::image_callback_ex2(MV_FRAME_OUT* pstFrame, void *pUser
         return;
     ++camera->received_;
     if (!pstFrame || !pstFrame->pBufAddr ||
-        pstFrame->stFrameInfo.enPixelType != PixelType_Gvsp_YUV422_YUYV_Packed) {
+        pstFrame->stFrameInfo.enPixelType != camera->pixelFormat_) {
         ++camera->invalid_;
         return;
     }
@@ -761,14 +786,19 @@ void __stdcall HikCamera::image_callback_ex2(MV_FRAME_OUT* pstFrame, void *pUser
     }
     const auto& info = pstFrame->stFrameInfo;
     if (info.nWidth != buffer->width || info.nHeight != buffer->height ||
-        info.nFrameLen != static_cast<unsigned int>(buffer->bufferSize) ||
+        info.nFrameLen != camera->nPayloadSize_ ||
         dma_sync_device_to_cpu(buffer->dmaFd) != 0) {
         ++camera->invalid_;
         camera->sourcePool.release_buffer(buffer);
         return;
     }
-    memcpy(buffer->virtAddr, pstFrame->pBufAddr, buffer->bufferSize);
-    if (dma_sync_cpu_to_device(buffer->dmaFd) != 0) {
+    bool written = true;
+    if (camera->pixelFormat_ == PixelType_Gvsp_BayerGR8) {
+        written = demosaicBayerGR8(pstFrame->pBufAddr, buffer->width, buffer->height, buffer->virtAddr);
+    } else {
+        memcpy(buffer->virtAddr, pstFrame->pBufAddr, camera->nPayloadSize_);
+    }
+    if (dma_sync_cpu_to_device(buffer->dmaFd) != 0 || !written) {
         ++camera->invalid_;
         camera->sourcePool.release_buffer(buffer);
         return;

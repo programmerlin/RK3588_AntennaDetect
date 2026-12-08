@@ -67,9 +67,13 @@ public:
     /*
         * @brief: 打开设备并准备开始采集
         * @param binning: 水平和垂直像素合并倍率
+        * @param pixelFormat: 相机传输格式，支持 YUYV422 和 BayerGR8
+        * @param exposureUs: 手动曝光微秒数，0 表示自动曝光
         * @return: 打开成功返回true，失败返回false
     */
-    bool Camera_Open(unsigned int binning = 2);
+    bool Camera_Open(unsigned int binning = 2,
+                     MvGvspPixelType pixelFormat = PixelType_Gvsp_YUV422_YUYV_Packed,
+                     float exposureUs = 0.0f);
 
     /*
         * @brief: 获取图像数据，通常需要在内部采集线程中调用
@@ -134,7 +138,7 @@ public:
     /* --- 引擎使用的内存资源 --- */
     // 留给外部业务（如 AntennaVisioner）直接进行处理的接口
     ThreadSafeQueue<DmaBuffer_t*> yoloTaskQueue; ///< 引擎生成的 YOLO 任务队列 (封装 RGB 图像)
-    DmaBufferPool sourcePool;                    ///< 源图像内存 (存储 YUYV 原始图像)
+    DmaBufferPool sourcePool;                    ///< 源图像内存 (YUYV 或去马赛克后的 RGB888)
     DmaBufferPool yoloPool;                      ///< YOLO 内存 (经 RGA 转换的 RGB 图像)
 
 private:
@@ -152,18 +156,19 @@ private:
     void rga_dispatch_thread_func();
 
     /**
-     * @brief 内部使用RGA硬件实现YUYV转RGB的转换函数
+     * @brief 使用 RGA 将源图像转换并等比例缩放至 RGB888 检测图像
      * @param srcBuf 源 DMA Buffer
      * @param dstBuf 目标 DMA Buffer
      * @return true 转换成功 | false 转换失败
      */
-    bool rga_YUV422_to_RGB888(DmaBuffer_t* srcBuf, DmaBuffer_t* dstBuf);
+    bool rga_letterbox(DmaBuffer_t* srcBuf, DmaBuffer_t* dstBuf);
 
     /* --- 私有成员变量 --- */
     int cameraDeviceIndex_;                   ///< 相机设备索引
     void* deviceHandle_;                      ///< 海康 SDK 设备句柄
     std::unique_ptr<uint8_t[]> pData_;        ///< 轮询模式下的数据缓存 (独占智能指针)
     unsigned int nPayloadSize_;               ///< 单帧数据最大载荷大小
+    MvGvspPixelType pixelFormat_ = PixelType_Gvsp_YUV422_YUYV_Packed;
     MV_FRAME_OUT_INFO_EX stImageInfo_;        ///< 图像输出信息结构体
     CameraStatus cameraStatus_;               ///< 当前相机状态
     bool openGrabCallback_;                   ///< 是否启用了回调模式标记

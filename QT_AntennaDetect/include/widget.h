@@ -98,6 +98,8 @@ protected:
     QString samplePath_;
     int cameraIndex_ = 0;
     unsigned int cameraBinning_ = 2;
+    MvGvspPixelType cameraPixelFormat_ = PixelType_Gvsp_YUV422_YUYV_Packed;
+    float cameraExposureUs_ = 0.0f;
     int cameraFrames_ = 0;
     int cameraInferenceOk_ = 0;
     int cameraInferenceFailed_ = 0;

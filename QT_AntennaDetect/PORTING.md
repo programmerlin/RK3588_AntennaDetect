@@ -21,9 +21,11 @@ Qt 核心库及平台插件由目标板自身的 Qt 环境提供，不覆盖系�
 ## 设备配置与运行
 
 `platforms/<soc>/qt-device.ini` 构建时复制到对应安装目录。配置显示后端、窗口大小、相机索引及模型路径。
-相机配置中的 `binning` 指定水平与垂直合并倍率，`poll_interval_ms` 指定 Qt 取最新帧的间隔。
-RK3588 使用 4×4 合并和 30 ms 间隔。缺少这两个配置项时，应用采用 2×2 合并和 100 ms 间隔。
-在 ELF2 的 USB 2.0 路径上，4×4 合并实测输出 1024×614 YUYV422。30 秒带屏测试收到并检测 362 帧，约 12.06 FPS，零推理失败。
+`[camera]` 中的 `pixel_format` 可设为 `bayergr8` 或 `yuyv422`。`binning` 指定水平与垂直合并倍率，
+`poll_interval_ms` 指定 Qt 取最新帧的间隔，`exposure_us` 指定手动曝光时间，填 `0` 使用自动曝光。
+ELF2 RK3588 的配置为 BayerGR8、4×4 合并、5000 µs 曝光和 20 ms 取帧间隔。BayerGR8 由 OpenCV 去马赛克并直接写入 RGB888 DMA 缓冲区，随后由 RGA 缩放和补边。
+缺少相机配置项时，应用采用 YUYV422、2×2 合并、自动曝光和 100 ms 间隔。ELF2 上可通过 `pixel_format=yuyv422`、`exposure_us=0` 和 `poll_interval_ms=30` 回到此前的 4×4 YUYV422 配置。
+ELF2 的 USB 2.0 实测 BayerGR8 输出 1024×614、每帧 628736 字节。30 秒带屏测试收到 923 帧并全部完成 RGA，697 帧完成 YOLO 检测，约 23.19 FPS，零推理失败。
 RK3588 实测 DSI 为 1024×600，EGLFS 可用；RK3568 的 linuxfb 配置待旧 SDK 和实板回归。
 目前保留历史标定代码但不使用未确认的物理坐标矩阵，外部设备为离线状态；Qt 不打开物理串口或发送控制指令。
 `serial/mode=offline` 用于标明当前验收配置，不是外部输出启用开关。
