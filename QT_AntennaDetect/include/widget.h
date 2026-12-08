@@ -8,6 +8,9 @@
 #include <QFileInfo>
 #include <QFileDialog>
 #include <QMessageBox>
+#include <atomic>
+#include <mutex>
+#include <thread>
 
 // OpenCV 头文件
 #include <opencv2/opencv.hpp>
@@ -58,6 +61,7 @@ private slots:
 
     // 相机处理槽函数
     void processCameraFrame();
+    void presentPendingCameraFrame();
 
     // 图像处理相关槽函数
     void applyGrayscale();
@@ -102,9 +106,11 @@ protected:
     unsigned int cameraBinning_ = 2;
     MvGvspPixelType cameraPixelFormat_ = PixelType_Gvsp_YUV422_YUYV_Packed;
     float cameraExposureUs_ = 0.0f;
-    int cameraFrames_ = 0;
-    int cameraInferenceOk_ = 0;
-    int cameraInferenceFailed_ = 0;
+    bool cameraFrameDriven_ = false;
+    std::atomic<int> cameraFrames_{0};
+    std::atomic<int> cameraInferenceOk_{0};
+    std::atomic<int> cameraInferenceFailed_{0};
+    std::atomic<uint64_t> cameraDisplaySkipped_{0};
     bool cameraBenchmarkActive_ = false;
     int cameraDisplaySubmitted_ = 0;
     int cameraDisplayPainted_ = 0;
@@ -152,8 +158,25 @@ protected:
     cv::Mat convertToQtFormat(const cv::Mat& image);
 
     // 相机方法
+    struct CameraFrame {
+        cv::Mat original;
+        cv::Mat processed;
+        std::vector<DetectionResult> detections;
+        bool attempted = false;
+        bool succeeded = false;
+    };
+
     bool startCamera();
     void stopCamera();
+    void cameraProcessingLoop(Antenna_Visioner* detector);
+    CameraFrame detectCameraFrame(const cv::Mat& rgb, Antenna_Visioner* detector);
+    void presentCameraFrame(CameraFrame frame);
+
+    std::thread cameraWorker_;
+    std::atomic<bool> cameraWorkerRunning_{false};
+    std::mutex cameraPresentationMutex_;
+    CameraFrame pendingCameraFrame_;
+    bool cameraPresentationPosted_ = false;
 
     // 视频方法
     bool startVideoPlayback(const QString& path);

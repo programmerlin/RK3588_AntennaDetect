@@ -343,13 +343,30 @@ bool HikCamera::get_converted_frame(cv::Mat& rgbImage, unsigned int timeoutMs)
     }
 
     DmaBuffer_t* latest = nullptr;
-    DmaBuffer_t* temp = nullptr;
 
     // 获取最新的一帧（丢弃队列中积压的旧帧，保证实时性）
     if (!yoloTaskQueue.try_pop(latest)) {
         return false;  // 当前无可用帧
     }
+    return copy_latest_frame(rgbImage, latest);
+}
 
+bool HikCamera::wait_for_converted_frame(cv::Mat& rgbImage, const std::atomic<bool>& running)
+{
+    DmaBuffer_t* latest = nullptr;
+    return cameraStatus_ == CameraStatus::OPENED &&
+           yoloTaskQueue.wait_pop(latest, running) &&
+           copy_latest_frame(rgbImage, latest);
+}
+
+void HikCamera::wake_frame_waiters()
+{
+    yoloTaskQueue.wake_waiters();
+}
+
+bool HikCamera::copy_latest_frame(cv::Mat& rgbImage, DmaBuffer_t* latest)
+{
+    DmaBuffer_t* temp = nullptr;
     // 继续弹出队列中剩余的旧帧并释放，只保留最新的一帧
     while (yoloTaskQueue.try_pop(temp)) {
         yoloPool.release_buffer(latest);  // 释放旧帧

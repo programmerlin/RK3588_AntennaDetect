@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <queue>
 #include <mutex>
 #include <condition_variable>
@@ -24,6 +25,23 @@ public:
         val = queue_.front();
         queue_.pop();
         return true;
+    }
+
+    bool wait_pop(T& val, const std::atomic<bool>& running)
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        cond_.wait(lock, [this, &running] { return !running || !queue_.empty(); });
+        if (!running)
+            return false;
+        val = queue_.front();
+        queue_.pop();
+        return true;
+    }
+
+    void wake_waiters()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        cond_.notify_all();
     }
 
     // 压入元素

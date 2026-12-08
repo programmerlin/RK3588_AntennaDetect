@@ -110,6 +110,10 @@ public:
      */
     bool get_converted_frame(cv::Mat& rgbImage, unsigned int timeoutMs);
 
+    // 消费线程等待新帧。停止时先清除 running，再唤醒队列。
+    bool wait_for_converted_frame(cv::Mat& rgbImage, const std::atomic<bool>& running);
+    void wake_frame_waiters();
+
     /**
      * @brief 创建RGA硬件加速的后台转换线程
      * @return true 成功 | false 失败
@@ -143,6 +147,8 @@ public:
     DmaBufferPool yoloPool;                      ///< YOLO 内存 (经 RGA 转换的 RGB 图像)
 
 private:
+    bool copy_latest_frame(cv::Mat& rgbImage, DmaBuffer_t* latest);
+
     /**
      * @brief SDK底层抓取图像的回调函数 (静态成员)
      * @param pstFrame 帧数据信息

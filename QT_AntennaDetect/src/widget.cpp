@@ -14,6 +14,7 @@
 #include <QEventLoop>
 #include <QScreen>
 #include <QTemporaryDir>
+#include <utility>
 
 Widget::Widget(QWidget *parent) :
     QWidget(parent),
@@ -51,6 +52,7 @@ Widget::Widget(QWidget *parent) :
     else if (pixelFormat != "yuyv422")
         qWarning() << "Unsupported camera pixel format" << pixelFormat << "using YUYV422";
     cameraExposureUs_ = settings.value("camera/exposure_us", 0.0).toFloat();
+    cameraFrameDriven_ = settings.value("camera/frame_driven", false).toBool();
     modelPath = appDir.filePath(settings.value("models/yolo", "yolov8_model/best.rknn").toString());
     labelPath = appDir.filePath(settings.value("models/labels", "yolov8_model/antenna.txt").toString());
     samplePath_ = appDir.filePath(settings.value("models/sample", "yolov8_model/antenna.jpg").toString());
@@ -135,10 +137,7 @@ Widget::~Widget()
         videoTimer_ = nullptr;
     }
 
-    // 停止定时器
-    if (cameraTimer && cameraTimer->isActive()) {
-        cameraTimer->stop();
-    }
+    stopCamera();
 
     // 先释放 visioner (其析构会释放模型和DMA内存, 但不关闭相机)
     if (visioner) {
@@ -162,6 +161,9 @@ Widget::~Widget()
 
 void Widget::on_loadModelBtn_clicked()
 {
+    if (isDetecting)
+        return;
+
     // 选择 RKNN 模型文件
     QString selectedModelPath = QFileDialog::getOpenFileName(
         this,
@@ -830,7 +832,19 @@ bool Widget::startCamera()
         return false;
     }
     isDetecting = true;
-    cameraTimer->start();
+    if (cameraFrameDriven_) {
+        cameraWorkerRunning_ = true;
+        try {
+            cameraWorker_ = std::thread(&Widget::cameraProcessingLoop, this, modelLoaded ? visioner : nullptr);
+        } catch (const std::system_error& error) {
+            qWarning() << "Camera detection thread startup failed:" << error.what();
+            stopCamera();
+            updateStatus("相机检测线程启动失败");
+            return false;
+        }
+    } else {
+        cameraTimer->start();
+    }
     updateStatus(modelLoaded ? "相机已启动，实时检测中（外部设备离线）" : "相机已启动，预览中");
     return true;
 }
@@ -842,6 +856,14 @@ void Widget::stopCamera()
     }
 
     isDetecting = false;
+    cameraWorkerRunning_ = false;
+    if (cameraWorker_.joinable()) {
+        camera->wake_frame_waiters();
+        cameraWorker_.join();
+        std::lock_guard<std::mutex> lock(cameraPresentationMutex_);
+        pendingCameraFrame_ = {};
+        cameraPresentationPosted_ = false;
+    }
 
     // 暂停相机取流管线（停止RGA线程和SDK取流）
     if (camera) {
@@ -853,129 +875,163 @@ void Widget::stopCamera()
 
 void Widget::processCameraFrame()
 {
-    static int debugCounter = 0; // 用于周期打印调试信息
+    if (!isDetecting)
+        return;
 
-    if (!camera || !isDetecting) return;
+    cv::Mat rgb;
+    if (camera->get_converted_frame(rgb, 0))
+        presentCameraFrame(detectCameraFrame(rgb, modelLoaded ? visioner : nullptr));
+}
 
-    cv::Mat frame;
-    // 从RGA转换队列获取最新帧（已由硬件转换为RGB888格式）
-    if (camera->get_converted_frame(frame, 0)) {
-        if (frame.empty()) return;
-        ++cameraFrames_;
-
-        debugCounter = 0; // 取到帧，重置计数器
-
-        // RGA输出为RGB888，OpenCV标准为BGR → 通道转换
-        cv::cvtColor(frame, frame, cv::COLOR_RGB2BGR);
-
-        originalImage = frame.clone();
-        imageLoaded = true;
-
-        // 如果模型已加载，执行自动 YOLO 检测
-        if (modelLoaded && visioner) {
-            // BGR 工作 Mat；推理输入 DMA 由 Antenna_Visioner 管理。
-            cv::Mat& rgaMat = visioner->get_rga_mat();
-            frame.copyTo(rgaMat);
-
-            detectionResults.clear();
-
-            // detect_once 内部会绘制检测框，同时填充 detectionResults（含 box[4] 坐标）
-            if (!visioner->detect_once(rgaMat, detectionResults)) {
-                ++cameraInferenceFailed_;
-                processedImage = frame.clone();
-                displayImage(processedImage);
-                displayCameraResults("推理失败", "实时推理失败");
-                return;
-            }
+Widget::CameraFrame Widget::detectCameraFrame(const cv::Mat& rgb, Antenna_Visioner* detector)
+{
+    ++cameraFrames_;
+    CameraFrame frame;
+    cv::cvtColor(rgb, frame.original, cv::COLOR_RGB2BGR);
+    frame.processed = frame.original.clone();
+    frame.attempted = detector != nullptr;
+    if (frame.attempted) {
+        frame.succeeded = detector->detect_once(frame.processed, frame.detections);
+        if (frame.succeeded) {
             ++cameraInferenceOk_;
-
-            displayImage(rgaMat);
-            processedImage = rgaMat.clone();
-
-            // 实时显示检测结果中的真实世界坐标
-            if (!detectionResults.empty()) {
-                const auto& first = detectionResults[0];
-                float cx = (first.box[0] + first.box[2]) / 2.0f;
-                float cy = (first.box[1] + first.box[3]) / 2.0f;
-
-                float worldX, worldY;
-                bool hasCoord = pixelToRealWorld(cx, cy, rgaMat.cols, rgaMat.rows, worldX, worldY);
-
-                QString coordInfo;
-                if (hasCoord) {
-                    coordInfo = QString(" | 真实坐标: (%1, %2) mm")
-                                    .arg(worldX, 0, 'f', 1)
-                                    .arg(worldY, 0, 'f', 1);
-                }
-
-                // ResMLP 电压计算
-                float voltages[4] = {0};
-                bool hasVoltage = false;
-                if (hasCoord) {
-                    hasVoltage = computeVoltages(worldX, worldY, voltages);
-                }
-
-                QString voltageInfo;
-                if (hasVoltage) {
-                    voltageInfo = QString(" | 电压: %1/%2/%3/%4 V")
-                                      .arg(voltages[0], 0, 'f', 2)
-                                      .arg(voltages[1], 0, 'f', 2)
-                                      .arg(voltages[2], 0, 'f', 2)
-                                      .arg(voltages[3], 0, 'f', 2);
-
-                }
-
-                const QString summary = QString("%1 %2%3%4")
-                    .arg(QString::fromStdString(first.className))
-                    .arg(first.prop * 100, 0, 'f', 1)
-                    .arg(coordInfo)
-                    .arg(voltageInfo);
-
-                // 在结果文本框中也显示详细信息（第一个目标）
-                QString detail = QString("实时检测结果 — %1\n"
-                                         "━━━━━━━━━━━━━━━━━━\n\n"
-                                         "目标: %2\n"
-                                         "置信度: %3%\n"
-                                         "图像坐标: (%4, %5)\n")
-                                    .arg(QString::fromStdString(first.className))
-                                    .arg(QString::fromStdString(first.className))
-                                    .arg(first.prop * 100, 0, 'f', 1)
-                                    .arg(cx, 0, 'f', 1).arg(cy, 0, 'f', 1);
-
-                if (hasCoord) {
-                    detail += QString("真实坐标: (%1, %2) mm\n")
-                                  .arg(worldX, 0, 'f', 1)
-                                  .arg(worldY, 0, 'f', 1);
-                }
-
-                if (hasVoltage) {
-                    detail += QString("\n移相电压:\n");
-                    detail += QString("  通道1: %1 V\n").arg(voltages[0], 0, 'f', 3);
-                    detail += QString("  通道2: %1 V\n").arg(voltages[1], 0, 'f', 3);
-                    detail += QString("  通道3: %1 V\n").arg(voltages[2], 0, 'f', 3);
-                    detail += QString("  通道4: %1 V\n").arg(voltages[3], 0, 'f', 3);
-                    float avg = (voltages[0] + voltages[1] + voltages[2] + voltages[3]) / 4.0f;
-                    detail += QString("平均电压: %1 V\n").arg(avg, 0, 'f', 3);
-                }
-
-                if (detectionResults.size() > 1) {
-                    detail += QString("\n... 还有 %1 个目标\n").arg(detectionResults.size() - 1);
-                }
-
-                displayCameraResults(summary, detail);
-            } else {
-                displayCameraResults("未检测到目标", "实时推理完成\n未检测到目标");
-            }
         } else {
-            // 纯相机预览模式
-            displayImage(frame);
-            processedImage = frame.clone();
+            ++cameraInferenceFailed_;
+            frame.processed = frame.original.clone();
         }
+    }
+    return frame;
+}
+
+void Widget::cameraProcessingLoop(Antenna_Visioner* detector)
+{
+    cv::Mat rgb;
+    while (cameraWorkerRunning_) {
+        if (!camera->wait_for_converted_frame(rgb, cameraWorkerRunning_))
+            continue;
+
+        CameraFrame frame;
+        try {
+            frame = detectCameraFrame(rgb, detector);
+        } catch (const std::exception& error) {
+            ++cameraInferenceFailed_;
+            qWarning() << "Camera frame processing failed:" << error.what();
+            continue;
+        }
+        if (!cameraWorkerRunning_)
+            break;
+
+        {
+            std::lock_guard<std::mutex> lock(cameraPresentationMutex_);
+            if (!pendingCameraFrame_.processed.empty())
+                ++cameraDisplaySkipped_;
+            pendingCameraFrame_ = std::move(frame);
+            if (cameraPresentationPosted_)
+                continue;
+            cameraPresentationPosted_ = true;
+        }
+        QMetaObject::invokeMethod(this, "presentPendingCameraFrame", Qt::QueuedConnection);
+    }
+}
+
+void Widget::presentPendingCameraFrame()
+{
+    CameraFrame frame;
+    {
+        std::lock_guard<std::mutex> lock(cameraPresentationMutex_);
+        frame = std::move(pendingCameraFrame_);
+        cameraPresentationPosted_ = false;
+    }
+    if (isDetecting && !frame.processed.empty())
+        presentCameraFrame(std::move(frame));
+}
+
+void Widget::presentCameraFrame(CameraFrame frame)
+{
+    originalImage = std::move(frame.original);
+    processedImage = std::move(frame.processed);
+    imageLoaded = true;
+    displayImage(processedImage);
+
+    if (!frame.attempted)
+        return;
+    detectionResults = std::move(frame.detections);
+    if (!frame.succeeded) {
+        displayCameraResults("推理失败", "实时推理失败");
+        return;
+    }
+
+    if (!detectionResults.empty()) {
+        const auto& first = detectionResults[0];
+        float cx = (first.box[0] + first.box[2]) / 2.0f;
+        float cy = (first.box[1] + first.box[3]) / 2.0f;
+
+        float worldX, worldY;
+        bool hasCoord = pixelToRealWorld(cx, cy, processedImage.cols, processedImage.rows, worldX, worldY);
+
+        QString coordInfo;
+        if (hasCoord) {
+            coordInfo = QString(" | 真实坐标: (%1, %2) mm")
+                            .arg(worldX, 0, 'f', 1)
+                            .arg(worldY, 0, 'f', 1);
+        }
+
+        // ResMLP 电压计算
+        float voltages[4] = {0};
+        bool hasVoltage = false;
+        if (hasCoord) {
+            hasVoltage = computeVoltages(worldX, worldY, voltages);
+        }
+
+        QString voltageInfo;
+        if (hasVoltage) {
+            voltageInfo = QString(" | 电压: %1/%2/%3/%4 V")
+                              .arg(voltages[0], 0, 'f', 2)
+                              .arg(voltages[1], 0, 'f', 2)
+                              .arg(voltages[2], 0, 'f', 2)
+                              .arg(voltages[3], 0, 'f', 2);
+
+        }
+
+        const QString summary = QString("%1 %2%3%4")
+            .arg(QString::fromStdString(first.className))
+            .arg(first.prop * 100, 0, 'f', 1)
+            .arg(coordInfo)
+            .arg(voltageInfo);
+
+        // 在结果文本框中也显示详细信息（第一个目标）
+        QString detail = QString("实时检测结果 — %1\n"
+                                 "━━━━━━━━━━━━━━━━━━\n\n"
+                                 "目标: %2\n"
+                                 "置信度: %3%\n"
+                                 "图像坐标: (%4, %5)\n")
+                            .arg(QString::fromStdString(first.className))
+                            .arg(QString::fromStdString(first.className))
+                            .arg(first.prop * 100, 0, 'f', 1)
+                            .arg(cx, 0, 'f', 1).arg(cy, 0, 'f', 1);
+
+        if (hasCoord) {
+            detail += QString("真实坐标: (%1, %2) mm\n")
+                          .arg(worldX, 0, 'f', 1)
+                          .arg(worldY, 0, 'f', 1);
+        }
+
+        if (hasVoltage) {
+            detail += QString("\n移相电压:\n");
+            detail += QString("  通道1: %1 V\n").arg(voltages[0], 0, 'f', 3);
+            detail += QString("  通道2: %1 V\n").arg(voltages[1], 0, 'f', 3);
+            detail += QString("  通道3: %1 V\n").arg(voltages[2], 0, 'f', 3);
+            detail += QString("  通道4: %1 V\n").arg(voltages[3], 0, 'f', 3);
+            float avg = (voltages[0] + voltages[1] + voltages[2] + voltages[3]) / 4.0f;
+            detail += QString("平均电压: %1 V\n").arg(avg, 0, 'f', 3);
+        }
+
+        if (detectionResults.size() > 1) {
+            detail += QString("\n... 还有 %1 个目标\n").arg(detectionResults.size() - 1);
+        }
+
+        displayCameraResults(summary, detail);
     } else {
-        // 未取到帧：每隔约2秒打印一次（仅调试用）
-        if (++debugCounter % qMax(1, 2000 / cameraTimer->interval()) == 0) {
-            printf("[processCameraFrame] No frame available for ~2s\n");
-        }
+        displayCameraResults("未检测到目标", "实时推理完成\n未检测到目标");
     }
 }
 
@@ -1419,9 +1475,12 @@ bool Widget::runSmoke(bool cameraMode, const QString& screenshotPath)
             loop.exec();
             on_stopBtn_clicked();
             const auto after = camera->stats();
-            qInfo() << "QT_CAMERA_ROUND" << round + 1 << "frames" << cameraFrames_
-                    << "inference_ok" << cameraInferenceOk_ << "inference_failed" << cameraInferenceFailed_;
-            if (cameraFrames_ < 5 || cameraInferenceOk_ != cameraFrames_ || cameraInferenceFailed_ ||
+            const int frames = cameraFrames_.load();
+            const int inferenceOk = cameraInferenceOk_.load();
+            const int inferenceFailed = cameraInferenceFailed_.load();
+            qInfo() << "QT_CAMERA_ROUND" << round + 1 << "frames" << frames
+                    << "inference_ok" << inferenceOk << "inference_failed" << inferenceFailed;
+            if (frames < 5 || inferenceOk != frames || inferenceFailed ||
                 before.invalid != after.invalid || before.cpuConverted != after.cpuConverted ||
                 before.conversionFailed != after.conversionFailed || !camera->yoloTaskQueue.empty() ||
                 processedImage.empty())
@@ -1443,8 +1502,10 @@ bool Widget::runCameraBenchmark()
     QTimer::singleShot(3000, &warmup, &QEventLoop::quit);
     warmup.exec();
 
-    cameraFrames_ = cameraInferenceOk_ = cameraInferenceFailed_ = 0;
     cameraDisplaySubmitted_ = cameraDisplayPainted_ = cameraLastPaintedSubmission_ = 0;
+    const int okBefore = cameraInferenceOk_.load();
+    const int failedBefore = cameraInferenceFailed_.load();
+    const uint64_t skippedDisplayBefore = cameraDisplaySkipped_.load();
     const auto before = camera->stats();
     ui->imageLabel->installEventFilter(this);
     cameraBenchmarkActive_ = true;
@@ -1456,6 +1517,9 @@ bool Widget::runCameraBenchmark()
     loop.exec();
     const double seconds = elapsed.nsecsElapsed() / 1e9;
     const auto after = camera->stats();
+    const int inference = cameraInferenceOk_.load() - okBefore;
+    const int failures = cameraInferenceFailed_.load() - failedBefore;
+    const uint64_t skippedDisplay = cameraDisplaySkipped_.load() - skippedDisplayBefore;
 
     cameraBenchmarkActive_ = false;
     ui->imageLabel->removeEventFilter(this);
@@ -1463,6 +1527,7 @@ bool Widget::runCameraBenchmark()
 
     qInfo() << "CAMERA_BENCHMARK"
             << "platform" << QApplication::platformName()
+            << "frame_driven" << cameraFrameDriven_
             << "seconds" << seconds << "poll_ms" << cameraTimer->interval()
             << "received" << after.received - before.received
             << "rga" << after.hardwareConverted - before.hardwareConverted
@@ -1471,14 +1536,15 @@ bool Widget::runCameraBenchmark()
             << "pool_dropped" << after.dropped - before.dropped
             << "invalid" << after.invalid - before.invalid
             << "conversion_failed" << after.conversionFailed - before.conversionFailed
-            << "inference" << cameraInferenceOk_
-            << "inference_failed" << cameraInferenceFailed_
-            << "detection_fps" << cameraInferenceOk_ / seconds
+            << "inference" << inference
+            << "inference_failed" << failures
+            << "detection_fps" << inference / seconds
+            << "display_skipped" << skippedDisplay
             << "submitted" << cameraDisplaySubmitted_
             << "painted" << cameraDisplayPainted_
             << "display_fps" << cameraDisplayPainted_ / seconds;
-    return cameraInferenceOk_ > 0 && cameraDisplayPainted_ > 0 &&
-           cameraInferenceFailed_ == 0 && after.invalid == before.invalid &&
+    return inference > 0 && cameraDisplayPainted_ > 0 &&
+           failures == 0 && after.invalid == before.invalid &&
            after.conversionFailed == before.conversionFailed;
 }
 
