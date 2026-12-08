@@ -218,13 +218,35 @@ int release_yolov8_model(rknn_app_context_t *app_ctx) {
     return result;
 }
 
+static int run_prepared_yolov8(rknn_app_context_t* app_ctx, letterbox_t& letterbox,
+                               object_detect_result_list* results)
+{
+    const int status = rknn_run(app_ctx->rknn_ctx, nullptr);
+    if (status < 0) {
+        printf("rknn_run fail! ret=%d\n", status);
+        return -1;
+    }
+
+    std::vector<rknn_output> outputs(app_ctx->io_num.n_output);
+    std::vector<std::vector<int8_t>> decoded(app_ctx->io_num.n_output);
+    for (uint32_t index = 0; index < app_ctx->io_num.n_output; ++index) {
+        if (rknn_mem_sync(app_ctx->rknn_ctx, app_ctx->output_mems[index],
+                          RKNN_MEMORY_SYNC_FROM_DEVICE) != RKNN_SUCC ||
+            !decode_output(app_ctx->output_attrs[index], app_ctx->output_native_attrs[index],
+                           app_ctx->output_mems[index], decoded[index]))
+            return -1;
+        outputs[index].index = index;
+        outputs[index].size = decoded[index].size();
+        outputs[index].buf = decoded[index].data();
+    }
+    return post_process(app_ctx, outputs.data(), &letterbox, BOX_THRESH, NMS_THRESH, results);
+}
+
 int inference_yolov8_model(rknn_app_context_t *app_ctx, image_buffer_t *img,
                            object_detect_result_list *od_results, bool require_rga) {
     int ret;
     image_buffer_t dst_img{};
     letterbox_t letter_box{};
-    const float nms_threshold = NMS_THRESH;      // 默认的NMS阈值
-    const float box_conf_threshold = BOX_THRESH; // 默认的置信度阈值
     int bg_color = 114;
 
     if (!app_ctx || !app_ctx->rknn_ctx || !app_ctx->input_mems[0] || !img || !od_results) {
@@ -300,25 +322,54 @@ int inference_yolov8_model(rknn_app_context_t *app_ctx, image_buffer_t *img,
     //     printf("Error: dst_img.virt_addr is NULL!\n");
     // }
 
-    // Run
-    ret = rknn_run(app_ctx->rknn_ctx, nullptr);
-    if (ret < 0) {
-        printf("rknn_run fail! ret=%d\n", ret);
-        return -1;
-    }
+    return run_prepared_yolov8(app_ctx, letter_box, od_results);
+}
 
-    //NC1HWC2 to NCHW
-    std::vector<rknn_output> outputs(app_ctx->io_num.n_output);
-    std::vector<std::vector<int8_t>> decoded(app_ctx->io_num.n_output);
-    for (uint32_t index = 0; index < app_ctx->io_num.n_output; ++index) {
-        if (rknn_mem_sync(app_ctx->rknn_ctx, app_ctx->output_mems[index],
-                          RKNN_MEMORY_SYNC_FROM_DEVICE) != RKNN_SUCC ||
-            !decode_output(app_ctx->output_attrs[index], app_ctx->output_native_attrs[index],
-                           app_ctx->output_mems[index], decoded[index]))
-            return -1;
-        outputs[index].index = index;
-        outputs[index].size = decoded[index].size();
-        outputs[index].buf = decoded[index].data();
+int inference_yolov8_rgb(rknn_app_context_t* app_ctx, const unsigned char* rgb,
+                         size_t row_stride, object_detect_result_list* od_results)
+{
+    if (!app_ctx || !app_ctx->rknn_ctx || !app_ctx->input_mems[0] ||
+        !app_ctx->input_native_attrs || !rgb || !od_results ||
+        app_ctx->model_width <= 0 || app_ctx->model_height <= 0 || app_ctx->model_channel != 3)
+        return -1;
+
+    memset(od_results, 0, sizeof(*od_results));
+    const auto& attr = app_ctx->input_native_attrs[0];
+    const size_t width = app_ctx->model_width;
+    const size_t height = app_ctx->model_height;
+    const size_t row_bytes = width * 3;
+    const size_t dst_stride = (attr.w_stride ? attr.w_stride : width) * 3;
+    const size_t dst_rows = attr.h_stride ? attr.h_stride : height;
+    auto* destination = static_cast<unsigned char*>(app_ctx->input_mems[0]->virt_addr);
+    size_t destination_size = app_ctx->input_mems[0]->size;
+#if defined(RKNN_INPUT_DMA32)
+    destination = static_cast<unsigned char*>(app_ctx->input_dma_addr);
+    destination_size = app_ctx->input_dma_size;
+#endif
+    if (!destination || attr.fmt != RKNN_TENSOR_NHWC || attr.type != RKNN_TENSOR_UINT8 ||
+        row_stride < row_bytes || dst_stride < row_bytes || dst_rows < height ||
+        destination_size / dst_stride < dst_rows)
+        return -1;
+
+#if defined(RKNN_INPUT_DMA32)
+    if (dma_sync_device_to_cpu(app_ctx->input_dma_fd) != 0)
+        return -1;
+#endif
+    if (row_stride == row_bytes && dst_stride == row_bytes) {
+        memcpy(destination, rgb, row_bytes * height);
+    } else {
+        for (size_t row = 0; row < height; ++row)
+            memcpy(destination + row * dst_stride, rgb + row * row_stride, row_bytes);
     }
-    return post_process(app_ctx, outputs.data(), &letter_box, box_conf_threshold, nms_threshold, od_results);
+#if defined(RKNN_INPUT_DMA32)
+    if (dma_sync_cpu_to_device(app_ctx->input_dma_fd) != 0)
+        return -1;
+#else
+    if (rknn_mem_sync(app_ctx->rknn_ctx, app_ctx->input_mems[0], RKNN_MEMORY_SYNC_TO_DEVICE) != RKNN_SUCC)
+        return -1;
+#endif
+
+    letterbox_t identity{};
+    identity.scale = 1.0f;
+    return run_prepared_yolov8(app_ctx, identity, od_results);
 }

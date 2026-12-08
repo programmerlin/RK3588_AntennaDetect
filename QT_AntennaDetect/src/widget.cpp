@@ -14,6 +14,8 @@
 #include <QEventLoop>
 #include <QScreen>
 #include <QTemporaryDir>
+#include <algorithm>
+#include <iterator>
 #include <utility>
 
 Widget::Widget(QWidget *parent) :
@@ -53,6 +55,7 @@ Widget::Widget(QWidget *parent) :
         qWarning() << "Unsupported camera pixel format" << pixelFormat << "using YUYV422";
     cameraExposureUs_ = settings.value("camera/exposure_us", 0.0).toFloat();
     cameraFrameDriven_ = settings.value("camera/frame_driven", false).toBool();
+    cameraDirectRgbInput_ = settings.value("camera/direct_rgb_input", false).toBool();
     modelPath = appDir.filePath(settings.value("models/yolo", "yolov8_model/best.rknn").toString());
     labelPath = appDir.filePath(settings.value("models/labels", "yolov8_model/antenna.txt").toString());
     samplePath_ = appDir.filePath(settings.value("models/sample", "yolov8_model/antenna.jpg").toString());
@@ -891,7 +894,17 @@ Widget::CameraFrame Widget::detectCameraFrame(const cv::Mat& rgb, Antenna_Vision
     frame.processed = frame.original.clone();
     frame.attempted = detector != nullptr;
     if (frame.attempted) {
-        frame.succeeded = detector->detect_once(frame.processed, frame.detections);
+        QElapsedTimer elapsed;
+        if (cameraBenchmarkActive_)
+            elapsed.start();
+        if (cameraDirectRgbInput_)
+            frame.succeeded = detector->detect_rgb_frame(rgb, frame.processed, frame.detections);
+        else
+            frame.succeeded = detector->detect_once(frame.processed, frame.detections);
+        if (elapsed.isValid()) {
+            cameraInferenceNs_ += elapsed.nsecsElapsed();
+            ++cameraTimedInferences_;
+        }
         if (frame.succeeded) {
             ++cameraInferenceOk_;
         } else {
@@ -1444,6 +1457,39 @@ void Widget::initComponents()
     // YOLO 模型在 loadYOLOModel() 中初始化
 }
 
+bool Widget::verifyCameraRgbInput()
+{
+    const double scale = static_cast<double>(MODEL_INPUT_SIZE) / qMax(originalImage.cols, originalImage.rows);
+    const int width = qMax(1, qRound(originalImage.cols * scale));
+    const int height = qMax(1, qRound(originalImage.rows * scale));
+    cv::Mat square(MODEL_INPUT_SIZE, MODEL_INPUT_SIZE, CV_8UC3, cv::Scalar(114, 114, 114));
+    cv::Mat region = square(cv::Rect((MODEL_INPUT_SIZE - width) / 2, (MODEL_INPUT_SIZE - height) / 2,
+                                   width, height));
+    cv::resize(originalImage, region, region.size());
+    cv::Mat rgb;
+    cv::cvtColor(square, rgb, cv::COLOR_BGR2RGB);
+    cv::Mat referenceImage = square.clone();
+    const cv::Mat blank = cv::Mat::zeros(square.size(), square.type());
+    cv::Mat blankOutput = blank.clone();
+    std::vector<DetectionResult> reference, direct;
+    std::vector<DetectionResult> blankResults;
+    // 交替送入空图和天线图，验证输入缓冲在两条路径间正确更新。
+    if (!visioner->detect_once(blankOutput, blankResults) || !blankResults.empty() ||
+        !visioner->detect_rgb_frame(rgb, square, direct) ||
+        !visioner->detect_once(referenceImage, reference) ||
+        !visioner->detect_rgb_frame(blank, blankOutput, blankResults) || !blankResults.empty() ||
+        reference.empty() || reference.size() != direct.size())
+        return false;
+    for (size_t index = 0; index < reference.size(); ++index) {
+        if (reference[index].classId != direct[index].classId ||
+            qAbs(reference[index].prop - direct[index].prop) > 0.00001f ||
+            !std::equal(std::begin(reference[index].box), std::end(reference[index].box), direct[index].box))
+            return false;
+    }
+    qInfo() << "PASS: camera RGB input matches RGA preprocessing fixture" << direct.size();
+    return true;
+}
+
 bool Widget::runSmoke(bool cameraMode, const QString& screenshotPath)
 {
     const auto* screen = QApplication::primaryScreen();
@@ -1464,6 +1510,10 @@ bool Widget::runSmoke(bool cameraMode, const QString& screenshotPath)
             return false;
         qInfo() << "PASS: Qt sample image inference and display"
                 << "detections" << detectionResults.size() << "confidence" << detectionResults.front().prop;
+        if (cameraDirectRgbInput_ && !verifyCameraRgbInput()) {
+            qWarning() << "FAIL: camera RGB input comparison";
+            return false;
+        }
     } else {
         for (int round = 0; round < 2; ++round) {
             cameraFrames_ = cameraInferenceOk_ = cameraInferenceFailed_ = 0;
@@ -1506,6 +1556,8 @@ bool Widget::runCameraBenchmark()
     const int okBefore = cameraInferenceOk_.load();
     const int failedBefore = cameraInferenceFailed_.load();
     const uint64_t skippedDisplayBefore = cameraDisplaySkipped_.load();
+    const uint64_t inferenceNsBefore = cameraInferenceNs_.load();
+    const uint64_t timedBefore = cameraTimedInferences_.load();
     const auto before = camera->stats();
     ui->imageLabel->installEventFilter(this);
     cameraBenchmarkActive_ = true;
@@ -1520,6 +1572,8 @@ bool Widget::runCameraBenchmark()
     const int inference = cameraInferenceOk_.load() - okBefore;
     const int failures = cameraInferenceFailed_.load() - failedBefore;
     const uint64_t skippedDisplay = cameraDisplaySkipped_.load() - skippedDisplayBefore;
+    const uint64_t timed = cameraTimedInferences_.load() - timedBefore;
+    const uint64_t inferenceNs = cameraInferenceNs_.load() - inferenceNsBefore;
 
     cameraBenchmarkActive_ = false;
     ui->imageLabel->removeEventFilter(this);
@@ -1528,6 +1582,7 @@ bool Widget::runCameraBenchmark()
     qInfo() << "CAMERA_BENCHMARK"
             << "platform" << QApplication::platformName()
             << "frame_driven" << cameraFrameDriven_
+            << "direct_rgb" << cameraDirectRgbInput_
             << "seconds" << seconds << "poll_ms" << cameraTimer->interval()
             << "received" << after.received - before.received
             << "rga" << after.hardwareConverted - before.hardwareConverted
@@ -1539,6 +1594,7 @@ bool Widget::runCameraBenchmark()
             << "inference" << inference
             << "inference_failed" << failures
             << "detection_fps" << inference / seconds
+            << "mean_detection_ms" << (timed ? inferenceNs / (timed * 1e6) : 0)
             << "display_skipped" << skippedDisplay
             << "submitted" << cameraDisplaySubmitted_
             << "painted" << cameraDisplayPainted_

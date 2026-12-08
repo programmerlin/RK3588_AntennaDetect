@@ -23,6 +23,7 @@ Qt 核心库及平台插件由目标板自身的 Qt 环境提供，不覆盖系�
 `platforms/<soc>/qt-device.ini` 构建时复制到对应安装目录。配置显示后端、窗口大小、相机索引及模型路径。
 `[camera]` 中的 `pixel_format` 可设为 `bayergr8` 或 `yuyv422`。`binning` 指定水平与垂直合并倍率，
 `frame_driven=true` 时由 RGA 新帧唤醒独立检测线程，`poll_interval_ms` 用于定时模式。`exposure_us` 指定手动曝光时间，填 `0` 使用自动曝光。
+`direct_rgb_input=true` 让相机生成的 640×640 RGB888 直接写入 RKNN 输入缓冲区。关闭该项时采用常规颜色转换和 RGA 输入路径。
 ELF2 RK3588 的配置为 BayerGR8、4×4 合并、5000 µs 曝光和新帧唤醒检测。BayerGR8 由 OpenCV 去马赛克并直接写入 RGB888 DMA 缓冲区，随后由 RGA 缩放和补边。
 缺少相机配置项时，应用采用 YUYV422、2×2 合并、自动曝光和 100 ms 定时取帧。ELF2 上可通过 `pixel_format=yuyv422`、`exposure_us=0`、`frame_driven=false` 和 `poll_interval_ms=30` 回到此前的 4×4 YUYV422 定时配置。
 ELF2 的 USB 2.0 实测 BayerGR8 输出 1024×614、每帧 628736 字节。30 秒带屏测试收到 923 帧并全部完成 RGA，697 帧完成 YOLO 检测，约 23.19 FPS，零推理失败。

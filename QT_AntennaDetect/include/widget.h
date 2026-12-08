@@ -107,11 +107,14 @@ protected:
     MvGvspPixelType cameraPixelFormat_ = PixelType_Gvsp_YUV422_YUYV_Packed;
     float cameraExposureUs_ = 0.0f;
     bool cameraFrameDriven_ = false;
+    bool cameraDirectRgbInput_ = false;
     std::atomic<int> cameraFrames_{0};
     std::atomic<int> cameraInferenceOk_{0};
     std::atomic<int> cameraInferenceFailed_{0};
     std::atomic<uint64_t> cameraDisplaySkipped_{0};
-    bool cameraBenchmarkActive_ = false;
+    std::atomic<bool> cameraBenchmarkActive_{false};
+    std::atomic<uint64_t> cameraInferenceNs_{0};
+    std::atomic<uint64_t> cameraTimedInferences_{0};
     int cameraDisplaySubmitted_ = 0;
     int cameraDisplayPainted_ = 0;
     int cameraLastPaintedSubmission_ = 0;
@@ -168,6 +171,7 @@ protected:
 
     bool startCamera();
     void stopCamera();
+    bool verifyCameraRgbInput();
     void cameraProcessingLoop(Antenna_Visioner* detector);
     CameraFrame detectCameraFrame(const cv::Mat& rgb, Antenna_Visioner* detector);
     void presentCameraFrame(CameraFrame frame);

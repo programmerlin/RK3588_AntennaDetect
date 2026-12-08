@@ -115,15 +115,38 @@ bool Antenna_Visioner::prepare_input(const cv::Mat& bgr)
 
 bool Antenna_Visioner::detect_once(cv::Mat& outputFrame, std::vector<DetectionResult>& outResults)
 {
+    return detect_frame(outputFrame, outResults, nullptr);
+}
+
+bool Antenna_Visioner::detect_rgb_frame(const cv::Mat& rgb, cv::Mat& outputFrame,
+                                      std::vector<DetectionResult>& outResults)
+{
+    return detect_frame(outputFrame, outResults, &rgb);
+}
+
+bool Antenna_Visioner::detect_frame(cv::Mat& outputFrame, std::vector<DetectionResult>& outResults,
+                                  const cv::Mat* modelRgb)
+{
     std::lock_guard<std::mutex> lock(mtx_);
     outResults.clear();
     if (!initialized_ || outputFrame.empty() || outputFrame.dims != 2 ||
-        outputFrame.type() != CV_8UC3 || !prepare_input(outputFrame))
+        outputFrame.type() != CV_8UC3)
         return false;
 
     object_detect_result_list detections{};
-    if (inference_yolov8_model(&rknnAppCtx_, &input_, &detections, true) != 0 ||
-        detections.count < 0 || detections.count > OBJ_NUMB_MAX_SIZE)
+    int status;
+    if (modelRgb) {
+        if (modelRgb->empty() || modelRgb->type() != CV_8UC3 || modelRgb->dims != 2 ||
+            modelRgb->size() != outputFrame.size() ||
+            modelRgb->cols != rknnAppCtx_.model_width || modelRgb->rows != rknnAppCtx_.model_height)
+            return false;
+        status = inference_yolov8_rgb(&rknnAppCtx_, modelRgb->data, modelRgb->step[0], &detections);
+    } else {
+        if (!prepare_input(outputFrame))
+            return false;
+        status = inference_yolov8_model(&rknnAppCtx_, &input_, &detections, true);
+    }
+    if (status != 0 || detections.count < 0 || detections.count > OBJ_NUMB_MAX_SIZE)
         return false;
 
     std::vector<DetectionResult> results;
