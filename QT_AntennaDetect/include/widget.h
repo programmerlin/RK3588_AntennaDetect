@@ -26,7 +26,12 @@
 #include "ResMLP.h"
 
 // Modbus 串口通信 (RS232 四路电压输出)
-#include "ModbusComm.h"
+#include "PowerLink.h"
+#include <memory>
+
+class CalibrationPage;
+class QStackedLayout;
+class QPushButton;
 
 namespace Ui {
 class Widget;
@@ -41,7 +46,9 @@ public:
     ~Widget();
     bool runSmoke(bool cameraMode, const QString& screenshotPath);
     bool runVideoSmoke();
-    bool runCameraBenchmark();
+    bool runCalibrationSmoke();
+    bool runPowerSmoke();
+    bool runCameraBenchmark(bool profile = false);
 
 private slots:
     // 原有功能保留
@@ -106,8 +113,12 @@ protected:
     unsigned int cameraBinning_ = 2;
     MvGvspPixelType cameraPixelFormat_ = PixelType_Gvsp_YUV422_YUYV_Packed;
     float cameraExposureUs_ = 0.0f;
+#if defined(TARGET_SOC_RK3588)
+    float cameraUsb3ExposureUs_ = 0.0f;
+#endif
     bool cameraFrameDriven_ = false;
     bool cameraDirectRgbInput_ = false;
+    bool cameraSharedDma_ = false;
     std::atomic<int> cameraFrames_{0};
     std::atomic<int> cameraInferenceOk_{0};
     std::atomic<int> cameraInferenceFailed_{0};
@@ -115,9 +126,14 @@ protected:
     std::atomic<bool> cameraBenchmarkActive_{false};
     std::atomic<uint64_t> cameraInferenceNs_{0};
     std::atomic<uint64_t> cameraTimedInferences_{0};
+    std::atomic<uint64_t> cameraRgaToResultNs_{0};
+    std::atomic<uint64_t> cameraRgaToResultCount_{0};
     int cameraDisplaySubmitted_ = 0;
     int cameraDisplayPainted_ = 0;
     int cameraLastPaintedSubmission_ = 0;
+#if defined(ANTENNA_CAMERA_PROFILE)
+    std::chrono::steady_clock::time_point cameraPaintCallbackAt_;
+#endif
 
     // 视频文件检测相关成员
     cv::VideoCapture* videoCapture_;  // OpenCV 视频捕获对象
@@ -135,19 +151,29 @@ protected:
 
     // YOLO检测方法
     void performYOLODetection(const cv::Mat& image);
-    void displayYOLOResults(int srcW, int srcH);
+    void displayYOLOResults();
     void drawDetections(cv::Mat& image);
 
     // ResMLP 推理: 从真实世界坐标计算电压
     bool computeVoltages(float worldX, float worldY, float voltages[4]);
+    void togglePower();
+    void stopPower();
+    void refreshPower();
+    void offerPower(const float* volts, modbus::PowerLink::Clock::time_point when);
+    std::unique_ptr<modbus::PowerLink> power_;
+    QString powerDevice_;
+    int powerWriteIntervalMs_ = modbus::CHANNEL_INTERVAL_MS;
+    QPushButton* powerButton_ = nullptr;
+    QTimer* powerTimer_ = nullptr;
+    modbus::PowerLink::Clock::time_point validPowerAt_{};
 
-    // 真实世界坐标转换
-    cv::Mat homographyMatrix_;           // 透视变换矩阵 (3x3)
-    static constexpr int CAM_NATIVE_WIDTH = 2048;
-    static constexpr int CAM_NATIVE_HEIGHT = 1230;
+    // Only real-time camera frames have a verified mapping.
     static constexpr int MODEL_INPUT_SIZE = 640;
-    bool initCoordinateTransform();
-    bool pixelToRealWorld(float pixelX, float pixelY, int srcW, int srcH, float& worldX, float& worldY);
+    CalibrationPage* calibration_;
+    QPushButton* calibrationButton_;
+    QStackedLayout* pages_;
+    void openCalibration();
+    void refreshCalibrationStatus();
 
     // ResMLP 残差 MLP 推理
     resmlp::ResMLP resMLP_;              // 残差 MLP 模型实例
@@ -158,22 +184,28 @@ protected:
     void displayImage(const cv::Mat& image);
     void displayCameraResults(const QString& summary, const QString& detail);
     void updateImageInfo();
-    cv::Mat convertToQtFormat(const cv::Mat& image);
 
     // 相机方法
     struct CameraFrame {
+        modbus::PowerLink::Clock::time_point inputAt = modbus::PowerLink::Clock::now();
         cv::Mat original;
         cv::Mat processed;
         std::vector<DetectionResult> detections;
         bool attempted = false;
         bool succeeded = false;
+#if defined(ANTENNA_CAMERA_PROFILE)
+        std::chrono::steady_clock::time_point callbackAt;
+        std::chrono::steady_clock::time_point queuedForGuiAt;
+#endif
     };
 
     bool startCamera();
     void stopCamera();
     bool verifyCameraRgbInput();
+    bool verifyImageColorPath();
     void cameraProcessingLoop(Antenna_Visioner* detector);
-    CameraFrame detectCameraFrame(const cv::Mat& rgb, Antenna_Visioner* detector);
+    CameraFrame detectCameraFrame(const cv::Mat& rgb, Antenna_Visioner* detector,
+                                  const DmaBuffer_t* dma = nullptr);
     void presentCameraFrame(CameraFrame frame);
 
     std::thread cameraWorker_;

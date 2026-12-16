@@ -64,6 +64,8 @@ int inference_yolov8_model(rknn_app_context_t* app_ctx, image_buffer_t* img,
                            object_detect_result_list* od_results, bool require_rga = false);
 int inference_yolov8_rgb(rknn_app_context_t* app_ctx, const unsigned char* rgb,
                          size_t row_stride, object_detect_result_list* od_results);
+int inference_yolov8_dma_rgb(rknn_app_context_t* app_ctx, int fd, void* address,
+                             size_t size, size_t row_stride, object_detect_result_list* od_results);
 #else
 int inference_yolov8_model(rknn_app_context_t* app_ctx, image_buffer_t* img, object_detect_result_list* od_results);
 #endif

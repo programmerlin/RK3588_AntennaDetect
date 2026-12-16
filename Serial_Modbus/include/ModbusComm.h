@@ -16,12 +16,12 @@ static const uint8_t SLAVE_ADDR     = 0x01;
 /// 功能码: 写单个保持寄存器
 static const uint8_t FUNC_WRITE     = 0x06;
 
-/// 4 路电压寄存器地址
+/// 旧采集板的逻辑顺序，保留原有调用行为。新电源使用 PowerLink。
 static const uint16_t REG_ADDR[4] = {
-    0x01FE,   // 通道 1
-    0x02C6,   // 通道 2
-    0x032A,   // 通道 3
-    0x038E    // 通道 4
+    0x01FE,   // CH5
+    0x02C6,   // CH7
+    0x032A,   // CH8
+    0x038E    // CH9
 };
 
 /// 串口参数
@@ -103,6 +103,7 @@ public:
     bool writeAllVoltages(float v1, float v2, float v3, float v4);
 
 private:
+    friend class PowerLink;
     int fd_;                    // 串口文件描述符
     std::string device_;        // 设备路径
     int baud_;                  // 波特率

@@ -21,11 +21,11 @@ namespace resmlp {
 // ============================================================
 
 /// 四个阵列中心坐标 (单位: 米)
-static const float CENTERS[4][3] = {
-    { 0.16f,  0.16f, 0.0f},
-    {-0.16f,  0.16f, 0.0f},
-    { 0.16f, -0.16f, 0.0f},
-    {-0.16f, -0.16f, 0.0f}
+static const double CENTERS[4][3] = {
+    { 0.16,  0.16, 0.0f},
+    {-0.16,  0.16, 0.0f},
+    { 0.16, -0.16, 0.0f},
+    {-0.16, -0.16, 0.0f}
 };
 
 /// 默认的相位→电压 一元二次方程系数: phase = a*V² + b*V + c
@@ -37,10 +37,10 @@ static const float DEFAULT_COEFFS[4][3] = {
 };
 
 /// 固定 Z 坐标 (单位: 米, 与训练数据一致)
-static const float Z_FIXED = 3.6f;
+static const double Z_FIXED = 3.6;
 
 /// 最大中间特征维度 (用于缓冲区分配)
-static const int MAX_HIDDEN = 256;
+static const int MAX_HIDDEN = 512;
 
 /// 残差块数量
 static const int NUM_BLOCKS = 6;
@@ -97,12 +97,18 @@ public:
     /// 模型是否已加载
     bool isLoaded() const { return loaded_; }
 
+    double planeHeightMeters() const { return planeHeightMeters_; }
+    bool usesCalibratedVoltages() const { return calibratedVoltage_; }
+
     /// 高阶: 给定俯仰角 θ 和方位角 φ (度数), 输出 4 路电压值 (V)
     std::vector<float> predict(float thetaDeg, float phiDeg,
                                float zFixed = Z_FIXED);
 
     /// 高阶: 给定物理世界坐标 (x, y, z 米), 输出 4 路电压值 (V)
-    std::vector<float> predictFromXYZ(float x, float y, float z);
+    std::vector<float> predictFromXYZ(double x, double y, double z);
+
+    /// 给定物理世界坐标（米），返回四路相位（度）。
+    std::vector<float> predictPhasesFromXYZ(double x, double y, double z);
 
     /// 相位角 (度) → 电压 (V) — 使用一元二次方程
     static std::vector<float> phasesToVoltages(
@@ -111,10 +117,17 @@ public:
 
 private:
     bool loaded_;
+    bool calibratedVoltage_ = false;
+    double planeHeightMeters_ = Z_FIXED;
+    float featureMean_[20]{};
+    float featureScale_[20]{};
+    float voltageCoeffs_[4][3]{};
+    float voltageMin_ = 0;
+    float voltageMax_ = 14;
 
     // ======================== 模型参数 ========================
     BlockWeights blocks_[NUM_BLOCKS];
-    float* final_w_ = nullptr;   // layers.7.weight (8×32)
+    float* final_w_ = nullptr;   // layers.7.weight (8×32 或 8×64)
     float* final_b_ = nullptr;   // layers.7.bias   (8)
 
     // ======================== 工作缓冲区 ========================
@@ -138,8 +151,7 @@ private:
     // 执行一个 BasicBlock 的前向
     void forwardBlock(const BlockWeights& blk, const float* input, float* output);
 
-    // (x, y, z) → 20 维特征向量
-    static void extractFeatures(float x, float y, float z, float* feat);
+    std::vector<float> calibratedVoltages(const std::vector<float>& phasesDeg) const;
 
     // 内存释放
     void freeAll();

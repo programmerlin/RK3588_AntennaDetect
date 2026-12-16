@@ -27,9 +27,22 @@ int main(int argc, char *argv[])
         w.show();
 
     const QStringList args = a.arguments();
-    if (args.contains("--benchmark-camera")) {
+    if (args.contains("--smoke-power")) {
         QTimer::singleShot(100, &w, [&]() {
-            a.exit(w.runCameraBenchmark() ? EXIT_SUCCESS : EXIT_FAILURE);
+            a.exit(w.runPowerSmoke() ? EXIT_SUCCESS : EXIT_FAILURE);
+        });
+    } else if (args.contains("--smoke-calibration")) {
+        QTimer::singleShot(100, &w, [&]() {
+            a.exit(w.runCalibrationSmoke() ? EXIT_SUCCESS : EXIT_FAILURE);
+        });
+    } else if (args.contains("--benchmark-camera")
+#if defined(ANTENNA_CAMERA_PROFILE)
+        || args.contains("--profile-camera")
+#endif
+    ) {
+        const bool profile = args.contains("--profile-camera");
+        QTimer::singleShot(100, &w, [&]() {
+            a.exit(w.runCameraBenchmark(profile) ? EXIT_SUCCESS : EXIT_FAILURE);
         });
     } else if (args.contains("--smoke-static") || args.contains("--smoke-camera") || args.contains("--smoke-video")) {
         const bool cameraMode = args.contains("--smoke-camera");

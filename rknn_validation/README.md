@@ -5,6 +5,36 @@
 原 RK3568 模型保留在 `Antenna_Visioner/model/yolov8/best.rknn`。
 RK3588 模型为同目录的 `best_rk3588.rknn`。
 
+### 2026-12-14 当前 RK3588 模型
+
+使用 7∶2∶1 混合训练的 YOLOv8n 第 48 轮权重。Windows 端使用 Ultralytics 8.3.243、
+PyTorch 2.5.1 和 ONNX 1.18.0，Linux 端使用 RKNN-Toolkit2 2.3.2。
+导出时保留三个尺度各自的 DFL、sigmoid 分数及分数和，匹配部署端的九输出解码。
+
+```bash
+python export_antenna.py /path/to/best.pt mix721.onnx
+python convert_antenna.py mix721.onnx /path/to/Antenna_mix59.txt best_rk3588.rknn --target rk3588
+```
+
+仅使用训练集来源的校准图。原 49 张中有 7 张与测试集同帧、3 张与验证集同帧，
+排除后保留 39 张。按目标位置、全图和框内亮度补入 20 张 rx 训练图。
+统一为 640×640 PNG，非正方形原图等比例缩放后以灰度 114 补边。
+工具提示首层卷积权重有离群值。已用独立留出的 300 张图片做板端复核。
+
+| 文件 | SHA-256 |
+|---|---|
+| best.pt | `706001154053f32867f301268835f11d31abcbf389ee734e71b607f2f4bf913b` |
+| mix721.onnx | `eb47767d21dbc8b40085f64b5754de0640be2adae8368216281b517d377f384e` |
+| best_rk3588.rknn | `a844dfcc9af78d1eba801592620af2bce6307c9d0026eae5c4297467f724cc95` |
+
+RK3588 实测 Runtime 2.3.0、驱动 0.9.8。对每张 640×640 图片，
+普通 API、三次零拷贝和本次实验补充的共享 DMA 路径在规定容差内一致。
+板端固定置信度 0.25、NMS 0.45，300 张均仅检出一个正确框且 IoU ≥ 0.5。
+中心相对标注的平均欧氏误差从电脑浮点 0.720 px 变为板端 0.983 px，
+其中包含板端整数框的影响。正式 Qt 目录静态测试通过。未覆盖真实相机实时输入。
+
+### 2026-12-01 历史模型
+
 原始普通 ONNX 的输出是 `[1, 5, 8400]`，不能使用现有九输出后处理。
 本次选用同一训练权重的历史 Rockchip 优化导出 `best0702.onnx`，SHA256：
 

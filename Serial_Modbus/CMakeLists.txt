@@ -12,7 +12,7 @@ endif()
 
 set(THREADS_PREFER_PTHREAD_FLAG ON)
 find_package(Threads REQUIRED)
-add_library(Serial_Modbus_lib STATIC src/ModbusComm.cpp)
+add_library(Serial_Modbus_lib STATIC src/ModbusComm.cpp src/PowerLink.cpp)
 target_include_directories(Serial_Modbus_lib PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(Serial_Modbus_lib PUBLIC Threads::Threads)
 
@@ -28,5 +28,5 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 
     install(TARGETS Serial_Modbus_lib ARCHIVE DESTINATION lib)
     install(TARGETS modbus_test RUNTIME DESTINATION .)
-    install(FILES include/ModbusComm.h DESTINATION include)
+    install(FILES include/ModbusComm.h include/PowerLink.h DESTINATION include)
 endif()

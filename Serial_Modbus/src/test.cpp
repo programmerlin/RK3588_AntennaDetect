@@ -1,4 +1,5 @@
 #include "ModbusComm.h"
+#include "PowerLink.h"
 
 #include <array>
 #include <cerrno>
@@ -161,6 +162,178 @@ void testVirtualSerial()
     check(!badBaud.open() && !badBaud.isOpen(), "unsupported baud rejected");
 }
 
+void testPower()
+{
+    using Link=modbus::PowerLink;
+    using Ms=std::chrono::milliseconds;
+    VirtualSerial p;
+    if (!check(!p.slave.empty(),"power PTY")) return;
+    Link link(p.slave);
+    if (!check(link.start(),"arm only private power PTY")) return;
+    const float a[]={0.2f,2.34f,3.456f,14.0f}, b[]={4,5,6,7}, c[]={8,9,10,11};
+    const int expected[]={20,234,346,1400};
+    const int reg[]={710,810,910,1010};
+    auto t=Link::Clock::now();
+    uint8_t f[8];
+    bool ok=true;
+    for (int i=0;i<4 && ok;++i) {
+        link.submit(i==0?a:b,t);
+        link.tick(t);
+        ok=readExact(p.master,f,8) && f[0]==1 && f[1]==6 &&
+           ((f[2]<<8)|f[3])==reg[i] && ((f[4]<<8)|f[5])==expected[i] &&
+           modbus::ModbusComm::crc16(f,8)==0;
+        if (!ok) break;
+        ok=write(p.master,f,3)==3;
+        link.tick(t+Ms(20));
+        ok=ok && link.acknowledged()==i && write(p.master,f+3,5)==5;
+        link.tick(t+Ms(40));
+        link.submit(b,t+Ms(250));
+        link.tick(t+Ms(499));
+        ok=ok && link.acknowledged()==i+1 && noData(p.master);
+        t+=Ms(500);
+    }
+    check(ok && link.groups()==1,"CH7-10, scaling, CRC, split replies, interval and frozen batch");
+    link.submit(c,t);
+    link.tick(t);
+    check(readExact(p.master,f,8) && ((f[4]<<8)|f[5])==800,"only newest pending group sent");
+    link.stop();
+    check(!link.active() && link.state()==Link::State::Closed,"manual stop closes the power link");
+    auto begin=[&]() {
+        if (!link.start()) return false;
+        t=Link::Clock::now();
+        link.submit(a,t);
+        link.tick(t);
+        return readExact(p.master,f,8);
+    };
+    if (!check(begin(),"start new group after manual rearm")) return;
+    f[6]^=1;
+    if (!check(write(p.master,f,8)==8,"inject corrupt CRC")) return;
+    link.tick(t+Ms(10));
+    check(!link.active() && link.error().find("CRC")!=std::string::npos,"reject corrupt reply");
+    if (!begin()) { check(false,"prepare mismatched reply"); return; }
+    f[5]++;
+    auto crc=modbus::ModbusComm::crc16(f,6);
+    f[6]=uint8_t(crc); f[7]=uint8_t(crc>>8);
+    if (!check(write(p.master,f,8)==8,"inject mismatched value")) return;
+    link.tick(t+Ms(10));
+    check(!link.active() && link.acknowledged()==0,"reject mismatched value with valid CRC");
+    if (!begin()) { check(false,"prepare exception"); return; }
+    uint8_t e[]={1,0x86,2,0,0};
+    crc=modbus::ModbusComm::crc16(e,3);
+    e[3]=uint8_t(crc); e[4]=uint8_t(crc>>8);
+    if (!check(write(p.master,e,5)==5,"inject exception")) return;
+    link.tick(t+Ms(10));
+    check(!link.active() && link.error().find("2")!=std::string::npos,"RTU exception");
+    if (!begin()) { check(false,"prepare timeout"); return; }
+    link.submit(a,t+Ms(300));
+    link.tick(t+Ms(501));
+    check(!link.active() && link.acknowledged()==0,"timeout stops group without retry");
+    if (!begin()) { check(false,"prepare partial group timeout"); return; }
+    if (!check(write(p.master, f, 8) == 8, "echo first channel before partial group timeout"))
+        return;
+    link.tick(t + Ms(20));
+    link.submit(a, t + Ms(250));
+    link.tick(t + Ms(500));
+    if (!check(link.acknowledged() == 1 && readExact(p.master, f, 8) &&
+               ((f[2] << 8) | f[3]) == reg[1], "second channel sent after first echo"))
+        return;
+    link.submit(a, t + Ms(550));
+    link.submit(a, t + Ms(850));
+    link.tick(t + Ms(1001));
+    check(!link.active() && link.state() == Link::State::Fault &&
+          link.error().find("超时") != std::string::npos &&
+          link.acknowledged() == 1 && link.groups() == 0,
+          "second channel timeout preserves partial progress");
+    link.submit(a, t + Ms(1050));
+    link.tick(t + Ms(1050));
+    pollfd pending{p.master, POLLIN, 0};
+    check(poll(&pending, 1, 0) >= 0 && !(pending.revents & POLLIN),
+          "partial group timeout sends no retry or later channel");
+    if (!begin()) { check(false,"prepare watchdog"); return; }
+    link.tick(t+Ms(351));
+    check(!link.active(),"stale camera stops output");
+    for (float bad:{0.19f,14.01f,std::numeric_limits<float>::quiet_NaN()}) {
+        float invalid[]={1,2,3,bad};
+        bool started=link.start();
+        link.submit(invalid,Link::Clock::now());
+        check(started && !link.active() && link.acknowledged()==0,"reject invalid fourth channel before first write");
+    }
+    if (!begin()) { check(false,"prepare disconnect"); return; }
+    ::close(p.master);
+    p.master=-1;
+    link.tick(t+Ms(10));
+    check(!link.active(),"USB disconnect stops output");
+}
+
+void testFastPower()
+{
+    using Link = modbus::PowerLink;
+    using Ms = std::chrono::milliseconds;
+    VirtualSerial port;
+    if (!check(!port.slave.empty(), "create fast power PTY"))
+        return;
+    Link link(port.slave, Ms(0));
+    if (!check(link.start(), "arm acknowledgment-paced power link"))
+        return;
+
+    const float volts[] = {1, 2, 3, 4};
+    const auto sent = Link::Clock::now();
+    link.submit(volts, sent);
+    link.tick(sent);
+    uint8_t frame[8];
+    if (!check(readExact(port.master, frame, sizeof(frame)), "read first fast request"))
+        return;
+    link.tick(sent + Ms(20));
+    check(noData(port.master), "fast mode waits for reply before advancing");
+    if (!check(write(port.master, frame, sizeof(frame)) == sizeof(frame), "echo first fast request"))
+        return;
+    const auto acknowledged = sent + Ms(21);
+    link.tick(acknowledged);
+    link.tick(acknowledged + Ms(4));
+    check(link.acknowledged() == 1 && noData(port.master), "fast mode preserves RTU reply silence");
+    auto channelSent = acknowledged + Ms(5);
+    link.tick(channelSent);
+    if (!check(readExact(port.master, frame, sizeof(frame)) && ((frame[2] << 8) | frame[3]) == 810,
+               "fast mode sends CH8 immediately after the silent interval"))
+        return;
+
+    const float queued[] = {5, 6, 7, 8};
+    link.submit(queued, channelSent + Ms(1));
+    link.submit(nullptr, channelSent + Ms(2));
+    const int registers[] = {710, 810, 910, 1010};
+    bool completed = true;
+    for (int channel = 1; channel < 4 && completed; ++channel) {
+        completed = ((frame[2] << 8) | frame[3]) == registers[channel] &&
+                    ((frame[4] << 8) | frame[5]) == (channel + 1) * 100 &&
+                    write(port.master, frame, sizeof(frame)) == sizeof(frame);
+        if (!completed) break;
+        link.tick(channelSent + Ms(21));
+        channelSent += Ms(26);
+        link.tick(channelSent);
+        if (channel < 3) completed = readExact(port.master, frame, sizeof(frame));
+    }
+    if (!check(completed && link.groups() == 1 && noData(port.master),
+               "target loss finishes the frozen group and cancels the queued group"))
+        return;
+
+    for (int elapsed : {150, 300, 450}) {
+        const auto now = channelSent + Ms(elapsed);
+        link.submit(nullptr, now);
+        link.tick(now);
+    }
+    check(link.active() && link.groups() == 1 && noData(port.master),
+          "fresh invalid detections hold the last confirmed voltages without writing");
+    const auto recovered = channelSent + Ms(460);
+    link.submit(queued, recovered);
+    link.tick(recovered);
+    check(readExact(port.master, frame, sizeof(frame)) && ((frame[2] << 8) | frame[3]) == 710 &&
+          ((frame[4] << 8) | frame[5]) == 500, "fresh valid target automatically resumes CH7-10");
+    link.submit(nullptr, recovered + Ms(1));
+    link.tick(recovered + Ms(352));
+    check(!link.active() && link.state() == Link::State::Fault,
+          "camera frame watchdog remains active during target loss");
+}
+
 void testRegularFile()
 {
     char path[] = "/tmp/modbus-test.XXXXXX";
@@ -182,6 +355,8 @@ int main(int argc, char**)
     }
     testCrc();
     testVirtualSerial();
+    testPower();
+    testFastPower();
     testRegularFile();
     std::cout << "SUMMARY: " << passed << " passed, " << failed << " failed" << std::endl;
     return failed ? EXIT_FAILURE : EXIT_SUCCESS;

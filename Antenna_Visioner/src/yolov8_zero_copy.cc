@@ -22,6 +22,9 @@
 #include "common.h"
 #include "file_utils.h"
 #include "image_utils.h"
+#if defined(ANTENNA_CAMERA_PROFILE)
+#include "camera_profile.h"
+#endif
 #if defined(RKNN_INPUT_DMA32)
 #include "dma_alloc.h"
 #endif
@@ -221,12 +224,20 @@ int release_yolov8_model(rknn_app_context_t *app_ctx) {
 static int run_prepared_yolov8(rknn_app_context_t* app_ctx, letterbox_t& letterbox,
                                object_detect_result_list* results)
 {
+#if defined(ANTENNA_CAMERA_PROFILE)
+    using namespace CameraProfile;
+    const auto runStarted = mark();
+#endif
     const int status = rknn_run(app_ctx->rknn_ctx, nullptr);
     if (status < 0) {
         printf("rknn_run fail! ret=%d\n", status);
         return -1;
     }
 
+#if defined(ANTENNA_CAMERA_PROFILE)
+    record(Stage::Npu, runStarted);
+    const auto decodeStarted = mark();
+#endif
     std::vector<rknn_output> outputs(app_ctx->io_num.n_output);
     std::vector<std::vector<int8_t>> decoded(app_ctx->io_num.n_output);
     for (uint32_t index = 0; index < app_ctx->io_num.n_output; ++index) {
@@ -239,7 +250,16 @@ static int run_prepared_yolov8(rknn_app_context_t* app_ctx, letterbox_t& letterb
         outputs[index].size = decoded[index].size();
         outputs[index].buf = decoded[index].data();
     }
-    return post_process(app_ctx, outputs.data(), &letterbox, BOX_THRESH, NMS_THRESH, results);
+#if defined(ANTENNA_CAMERA_PROFILE)
+    record(Stage::Decode, decodeStarted);
+    const auto postStarted = mark();
+#endif
+    const int result = post_process(app_ctx, outputs.data(), &letterbox, BOX_THRESH, NMS_THRESH, results);
+#if defined(ANTENNA_CAMERA_PROFILE)
+    if (result == 0)
+        record(Stage::Postprocess, postStarted);
+#endif
+    return result;
 }
 
 int inference_yolov8_model(rknn_app_context_t *app_ctx, image_buffer_t *img,
@@ -323,6 +343,49 @@ int inference_yolov8_model(rknn_app_context_t *app_ctx, image_buffer_t *img,
     // }
 
     return run_prepared_yolov8(app_ctx, letter_box, od_results);
+}
+
+int inference_yolov8_dma_rgb(rknn_app_context_t* app_ctx, int fd, void* address,
+                             size_t size, size_t row_stride, object_detect_result_list* od_results)
+{
+    const auto& attr = app_ctx->input_native_attrs[0];
+    const size_t width = app_ctx->model_width;
+    const size_t height = app_ctx->model_height;
+    if (fd < 0 || !address || attr.fmt != RKNN_TENSOR_NHWC || attr.type != RKNN_TENSOR_UINT8 ||
+        (attr.w_stride && attr.w_stride != width) || (attr.h_stride && attr.h_stride != height) ||
+        row_stride != width * 3 || size < attr.size_with_stride ||
+        attr.size_with_stride != row_stride * height)
+        return -1;
+
+#if defined(ANTENNA_CAMERA_PROFILE)
+    using namespace CameraProfile;
+    const auto bindStarted = mark();
+#endif
+    auto* input = rknn_create_mem_from_fd(app_ctx->rknn_ctx, fd, address, attr.size_with_stride, 0);
+    if (!input)
+        return -1;
+    auto inputAttr = attr;
+    int status = rknn_set_io_mem(app_ctx->rknn_ctx, input, &inputAttr);
+    if (status == RKNN_SUCC) {
+#if defined(ANTENNA_CAMERA_PROFILE)
+        record(Stage::DmaBind, bindStarted);
+#endif
+        memset(od_results, 0, sizeof(*od_results));
+        letterbox_t identity{};
+        identity.scale = 1.0f;
+        status = run_prepared_yolov8(app_ctx, identity, od_results);
+    }
+#if defined(ANTENNA_CAMERA_PROFILE)
+    const auto releaseStarted = mark();
+#endif
+    inputAttr = attr;
+    const int restore = rknn_set_io_mem(app_ctx->rknn_ctx, app_ctx->input_mems[0], &inputAttr);
+    const int destroy = rknn_destroy_mem(app_ctx->rknn_ctx, input);
+#if defined(ANTENNA_CAMERA_PROFILE)
+    if (restore == RKNN_SUCC && destroy == RKNN_SUCC)
+        record(Stage::DmaRelease, releaseStarted);
+#endif
+    return restore == RKNN_SUCC && destroy == RKNN_SUCC ? status : -1;
 }
 
 int inference_yolov8_rgb(rknn_app_context_t* app_ctx, const unsigned char* rgb,

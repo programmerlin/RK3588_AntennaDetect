@@ -28,6 +28,8 @@ float* ResMLP::allocF(int n) {
 
 void ResMLP::freeAll() {
     loaded_ = false;
+    calibratedVoltage_ = false;
+    planeHeightMeters_ = Z_FIXED;
     for (int i = 0; i < NUM_BLOCKS; i++) {
         auto& b = blocks_[i];
         delete[] b.w1;      b.w1 = nullptr;
@@ -136,29 +138,20 @@ void ResMLP::forwardBlock(const BlockWeights& blk,
 //  坐标与特征变换
 // ============================================================
 
-void ResMLP::extractFeatures(float x, float y, float z, float* feat) {
-    // 必须匹配 Python 特征排序:
-    //   feat[0..7]  = [sin(elev0), sin(azim0), sin(elev1), sin(azim1), ...]
-    //   feat[8..15] = [cos(elev0), cos(azim0), cos(elev1), cos(azim1), ...]
-    //   feat[16..19]= [dist0, dist1, dist2, dist3]
-    float sinVals[8];
-    float cosVals[8];
-    float dists[4];
-    for (int i = 0; i < 4; i++) {
-        float dx = x - CENTERS[i][0];
-        float dy = y - CENTERS[i][1];
-        float dz = z - CENTERS[i][2];
-        dists[i] = std::sqrt(dx*dx + dy*dy + dz*dz);
-        float elev = std::atan2(dz, std::sqrt(dx*dx + dy*dy));
-        float azim = std::atan2(dy, dx);
-        sinVals[i*2+0] = std::sin(elev);
-        sinVals[i*2+1] = std::sin(azim);
-        cosVals[i*2+0] = std::cos(elev);
-        cosVals[i*2+1] = std::cos(azim);
+template <typename Real>
+static void extractFeatures(Real x, Real y, Real z, Real* feat) {
+    for (int channel = 0; channel < 4; ++channel) {
+        const Real dx = x - static_cast<Real>(CENTERS[channel][0]);
+        const Real dy = y - static_cast<Real>(CENTERS[channel][1]);
+        const Real dz = z - static_cast<Real>(CENTERS[channel][2]);
+        const Real elevation = std::atan2(dz, std::sqrt(dx*dx + dy*dy));
+        const Real azimuth = std::atan2(dy, dx);
+        feat[channel*2] = std::sin(elevation);
+        feat[channel*2+1] = std::sin(azimuth);
+        feat[8+channel*2] = std::cos(elevation);
+        feat[8+channel*2+1] = std::cos(azimuth);
+        feat[16+channel] = std::sqrt(dx*dx + dy*dy + dz*dz);
     }
-    std::memcpy(feat,       sinVals, 8 * sizeof(float));
-    std::memcpy(feat + 8,   cosVals, 8 * sizeof(float));
-    std::memcpy(feat + 16,  dists,   4 * sizeof(float));
 }
 
 // ============================================================
@@ -195,6 +188,32 @@ std::vector<float> ResMLP::phasesToVoltages(
     return v;
 }
 
+std::vector<float> ResMLP::calibratedVoltages(const std::vector<float>& phases) const {
+    std::vector<float> result(4);
+    const double mid = (double(voltageMin_) + voltageMax_) / 2;
+    for (int channel = 0; channel < 4; ++channel) {
+        const double a = voltageCoeffs_[channel][0];
+        const double b = voltageCoeffs_[channel][1];
+        const double c = voltageCoeffs_[channel][2];
+        const double low = (a*voltageMin_ + b)*voltageMin_ + c;
+        const double span = (voltageMax_ - voltageMin_) * (a*(voltageMax_+voltageMin_) + b);
+        const double slope = 2*a*voltageMin_ + b;
+        const double firstDelta = std::fmod(phases[channel] - std::fmod(low,360) + 720, 360);
+        double best = std::numeric_limits<double>::infinity();
+        // Where two equivalent phases are achievable, use the voltage closer to mid-range.
+        for (double delta = firstDelta; delta <= span; delta += 360) {
+            const double voltage = voltageMin_ + 2*delta / (slope + std::sqrt(slope*slope + 4*a*delta));
+            if (voltage >= voltageMin_ - 1e-6 && voltage <= voltageMax_ + 1e-6 &&
+                std::abs(voltage-mid) < best) {
+                best = std::abs(voltage-mid);
+                result[channel] = std::max(voltageMin_, std::min(voltageMax_, float(voltage)));
+            }
+        }
+        if (!std::isfinite(best)) return {};
+    }
+    return result;
+}
+
 // ============================================================
 //  权重加载
 // ============================================================
@@ -218,7 +237,8 @@ bool ResMLP::load(const std::string& weightPath) try {
 
     uint32_t numT = 0;
     constexpr uint32_t expectedTensors = NUM_BLOCKS * 12 + 4 + 2;
-    if (!f.read(reinterpret_cast<char*>(&numT), sizeof(numT)) || numT != expectedTensors) {
+    if (!f.read(reinterpret_cast<char*>(&numT), sizeof(numT)) ||
+        (numT != expectedTensors && numT != expectedTensors + 4)) {
         std::cerr << "[ResMLP] Invalid tensor count" << std::endl;
         return false;
     }
@@ -272,26 +292,45 @@ bool ResMLP::load(const std::string& weightPath) try {
         return true;
     };
 
-    // ====== BasicBlock 配置: {name_idx, in_dim, out_dim} ======
-    int blockCfgs[6][3] = {
-        {0, 20, 64},     // layers.0: BB(20→64)
-        {1, 64, 128},    // layers.1: BB(64→128)
-        {2, 128, 256},   // layers.2: BB(128→256)
-        {3, 256, 128},   // layers.3: BB(256→128)
-        {4, 128, 64},    // layers.4: BB(128→64)
-        {5, 64, 32}      // layers.5: BB(64→32)
-    };
+    const bool calibrated = numT == expectedTensors + 4;
+    const int width = calibrated ? 128 : 64;
+    const int dimensions[] = {20, width, 2*width, 4*width, 2*width, width, width/2};
+    if (calibrated) {
+        const auto* means = check("input.mean", 20);
+        const auto* scales = check("input.scale", 20);
+        const auto* coefficients = check("voltage.coefficients", 12);
+        // Stored as [plane height in mm, minimum V, maximum V].
+        const auto* settings = check("voltage.settings", 3);
+        if (!means || !scales || !coefficients || !settings ||
+            (*settings)[0] <= 0 || (*settings)[1] < 0 || (*settings)[2] > 14 ||
+            (*settings)[1] >= (*settings)[2] ||
+            !std::all_of(scales->begin(), scales->end(), [](float value) { return value > 0; }))
+            return false;
+        planeHeightMeters_ = (*settings)[0]/1000.0;
+        voltageMin_ = (*settings)[1];
+        voltageMax_ = (*settings)[2];
+        std::copy(means->begin(), means->end(), featureMean_);
+        std::copy(scales->begin(), scales->end(), featureScale_);
+        for (int i = 0; i < 4; ++i) {
+            const double a = (*coefficients)[3*i];
+            const double b = (*coefficients)[3*i+1];
+            const double span = (voltageMax_ - voltageMin_) * (a*(voltageMax_+voltageMin_) + b);
+            if (2*a*voltageMin_ + b <= 0 || 2*a*voltageMax_ + b <= 0 ||
+                span < 360 || span >= 720)
+                return false;
+            std::copy_n(coefficients->begin() + 3*i, 3, voltageCoeffs_[i]);
+        }
+    }
 
     for (int bi = 0; bi < 6; bi++) {
-        int idx = blockCfgs[bi][0];
-        int inD = blockCfgs[bi][1];
-        int outD = blockCfgs[bi][2];
+        const int inD = dimensions[bi];
+        const int outD = dimensions[bi+1];
         auto& blk = blocks_[bi];
         blk.in_dim = inD;
         blk.out_dim = outD;
 
         char prefix[32];
-        std::snprintf(prefix, sizeof(prefix), "layers.%d", idx);
+        std::snprintf(prefix, sizeof(prefix), "layers.%d", bi);
 
         auto fmt = [&](const char* suffix) -> std::string {
             return std::string(prefix) + suffix;
@@ -322,8 +361,7 @@ bool ResMLP::load(const std::string& weightPath) try {
         }
     }
 
-    // Final Linear: layers.7 (32→8)
-    if (!copyTensor("layers.7.weight", 8 * 32, final_w_) ||
+    if (!copyTensor("layers.7.weight", 8 * dimensions[NUM_BLOCKS], final_w_) ||
         !copyTensor("layers.7.bias", 8, final_b_)) {
         freeAll();
         return false;
@@ -339,8 +377,10 @@ bool ResMLP::load(const std::string& weightPath) try {
         return false;
     }
 
+    calibratedVoltage_ = calibrated;
     loaded_ = true;
-    std::cout << "[ResMLP] 加载成功: " << NUM_BLOCKS << " blocks, final Linear(32→8)" << std::endl;
+    std::cout << "[ResMLP] Loaded width " << width << ", plane Z = "
+              << planeHeightMeters_ << " m" << std::endl;
     return true;
 } catch (const std::bad_alloc&) {
     freeAll();
@@ -351,39 +391,37 @@ bool ResMLP::load(const std::string& weightPath) try {
 //  前向推理
 // ============================================================
 
-std::vector<float> ResMLP::predictFromXYZ(float x, float y, float z) {
-    if (!loaded_) {
-        std::cerr << "[ResMLP] 模型未加载" << std::endl;
-        return {0,0,0,0};
+std::vector<float> ResMLP::predictFromXYZ(double x, double y, double z) {
+    auto phases = predictPhasesFromXYZ(x, y, z);
+    if (phases.empty()) return {};
+    return calibratedVoltage_ ? calibratedVoltages(phases) : phasesToVoltages(phases);
+}
+
+std::vector<float> ResMLP::predictPhasesFromXYZ(double x, double y, double z) {
+    if (!loaded_ || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
+        (calibratedVoltage_ && std::abs(z - planeHeightMeters_) > 1e-6))
+        return {};
+
+    if (calibratedVoltage_) {
+        double features[20];
+        extractFeatures(x, y, z, features);
+        for (int i = 0; i < 20; ++i)
+            buf_out_[i] = (features[i] - featureMean_[i]) / featureScale_[i];
+    } else {
+        extractFeatures(float(x), float(y), float(z), buf_out_);
     }
+    for (const auto& block : blocks_) forwardBlock(block, buf_out_, buf_out_);
+    linear(buf_out_, blocks_[NUM_BLOCKS-1].out_dim, final_w_, final_b_, 8, buf_final_);
 
-    // 1. 20-d 特征向量
-    float feat[20];
-    extractFeatures(x, y, z, feat);
-
-    // 2. 逐块推理
-    // 第一块的输入是 feat (20-d), 放到 buf_out_
-    std::memcpy(buf_out_, feat, 20 * sizeof(float));
-
-    for (int bi = 0; bi < NUM_BLOCKS; bi++) {
-        forwardBlock(blocks_[bi], buf_out_, buf_out_);
+    std::vector<float> phases(4);
+    for (int i = 0; i < 4; ++i) {
+        const double sine = buf_final_[i], cosine = buf_final_[i+4];
+        if (!std::isfinite(sine) || !std::isfinite(cosine) || (sine == 0 && cosine == 0))
+            return {};
+        const double degree = std::atan2(sine, cosine) * 180 / M_PI;
+        phases[i] = degree < 0 ? degree + 360 : degree;
     }
-
-    // 3. 最终 Linear(32→8)
-    linear(buf_out_, 32, final_w_, final_b_, 8, buf_final_);
-
-    // 4. arctan2 → 相位角 (度)
-    float phasesDeg[4];
-    for (int i = 0; i < 4; i++) {
-        float ang = std::atan2(buf_final_[i], buf_final_[i+4]);
-        float deg = ang * 180.0f / (float)M_PI;
-        deg = std::fmod(deg + 360.0f, 360.0f);
-        phasesDeg[i] = deg;
-    }
-
-    // 5. 相位 → 电压
-    std::vector<float> pv(phasesDeg, phasesDeg + 4);
-    return phasesToVoltages(pv);
+    return phases;
 }
 
 std::vector<float> ResMLP::predict(float thetaDeg, float phiDeg, float zFixed) {

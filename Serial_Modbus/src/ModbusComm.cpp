@@ -4,6 +4,7 @@
 #include <unistd.h>
 #include <termios.h>
 #include <sys/stat.h>
+#include <sys/file.h>
 #include <cmath>
 #include <cstring>
 #include <cstdio>
@@ -54,6 +55,10 @@ bool ModbusComm::open()
         return false;
     }
 
+    if (flock(fd_, LOCK_EX | LOCK_NB) != 0) {
+        close();
+        return false;
+    }
     // 清除非阻塞标志, 设为阻塞模式
     int flags = fcntl(fd_, F_GETFL, 0);
     if (flags < 0 || fcntl(fd_, F_SETFL, flags & ~O_NONBLOCK) < 0) {

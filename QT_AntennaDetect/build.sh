@@ -16,9 +16,14 @@ fi
 
 BUILD_DIR="$PROJECT_DIR/build/$TARGET_SOC"
 INSTALL_DIR="$PROJECT_DIR/install/$TARGET_SOC"
+CAMERA_PROFILE="${CAMERA_PROFILE:-0}"
+if [[ "$CAMERA_PROFILE" == 1 ]]; then
+    BUILD_DIR="$BUILD_DIR-profile"
+    INSTALL_DIR="$INSTALL_DIR-profile"
+fi
 mkdir -p "$BUILD_DIR" "$INSTALL_DIR/lib" "$INSTALL_DIR/model" "$INSTALL_DIR/yolov8_model"
 cd "$BUILD_DIR"
-"$QMAKE" "$PROJECT_DIR/QT_AntennaDetect_Step3.pro" "TARGET_SOC=$TARGET_SOC"
+"$QMAKE" "$PROJECT_DIR/QT_AntennaDetect_Step3.pro" "TARGET_SOC=$TARGET_SOC" "CAMERA_PROFILE=$CAMERA_PROFILE"
 make -j"${JOBS:-4}"
 test -x "$INSTALL_DIR/QT_AntennaDetect_Step3"
 
@@ -31,12 +36,15 @@ if [[ "$TARGET_SOC" == rk3588 ]]; then
 fi
 cp -a "$THIRD_PARTY/rknpu2/lib/librknnrt.so" "$INSTALL_DIR/lib/"
 cp -a "$THIRD_PARTY/libhikvision/lib/." "$INSTALL_DIR/lib/"
-for name in core imgproc imgcodecs videoio; do
+for name in core imgproc imgcodecs videoio calib3d features2d flann highgui; do
     cp -a "$THIRD_PARTY/opencv/lib/libopencv_${name}.so"* "$INSTALL_DIR/lib/"
 done
 cp "$MODEL_DIR/$MODEL" "$INSTALL_DIR/yolov8_model/best.rknn"
 cp "$MODEL_DIR/antenna.txt" "$MODEL_DIR/antenna.jpg" "$INSTALL_DIR/yolov8_model/"
 cp "$PROJECT_DIR/../ResMLP/model/ResMLP.weights" "$INSTALL_DIR/model/"
+if [[ "$TARGET_SOC" == rk3588 ]]; then
+    cp "$PROJECT_DIR/../ResMLP/model/ResMLP_1211.weights" "$INSTALL_DIR/model/"
+fi
 cp "$PROJECT_DIR/../platforms/$TARGET_SOC/qt-device.ini" "$INSTALL_DIR/qt-device.ini"
 cp "$PROJECT_DIR/run.sh" "$INSTALL_DIR/run.sh"
 chmod +x "$INSTALL_DIR/run.sh"

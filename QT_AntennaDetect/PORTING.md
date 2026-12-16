@@ -23,13 +23,19 @@ Qt 核心库及平台插件由目标板自身的 Qt 环境提供，不覆盖系�
 `platforms/<soc>/qt-device.ini` 构建时复制到对应安装目录。配置显示后端、窗口大小、相机索引及模型路径。
 `[camera]` 中的 `pixel_format` 可设为 `bayergr8` 或 `yuyv422`。`binning` 指定水平与垂直合并倍率，
 `frame_driven=true` 时由 RGA 新帧唤醒独立检测线程，`poll_interval_ms` 用于定时模式。`exposure_us` 指定手动曝光时间，填 `0` 使用自动曝光。
-`direct_rgb_input=true` 让相机生成的 640×640 RGB888 直接写入 RKNN 输入缓冲区。关闭该项时采用常规颜色转换和 RGA 输入路径。
-ELF2 RK3588 的配置为 BayerGR8、4×4 合并、5000 µs 曝光和新帧唤醒检测。BayerGR8 由 OpenCV 去马赛克并直接写入 RGB888 DMA 缓冲区，随后由 RGA 缩放和补边。
+`direct_rgb_input=true` 让相机生成的 640×640 RGB888 进入 RKNN RGB 输入路径。关闭该项时采用常规颜色转换和 RGA 输入路径。
+RK3588 默认启用 `shared_dma=true`（同时要求 `frame_driven=true` 和 `direct_rgb_input=true`），由 RKNN 直接读取 RGA 的 RGB888 输出 DMA 缓冲区。检测线程保留缓冲区直至推理调用和显示工作图读取完成，Qt 显示仍使用独立图像。
+将 `shared_dma` 设为 `false` 可恢复 RGB 拷贝输入；也可通过 `ANTENNA_SHARED_DMA=0 ./run.sh` 临时切换。RK3568、静态图片和本地视频不使用相机共享 DMA 路径。
+应用内部的三通道工作图统一为 RGB。相机预览直接构建 `QImage::Format_RGB888`，仍保留独立工作图和显示用深拷贝。图片和本地视频读取后转为 RGB，调用 OpenCV 保存彩色图片前转回 BGR。
+ELF2 RK3588 的配置为 BayerGR8、4×4 合并和新帧唤醒检测。BayerGR8 由 OpenCV 去马赛克并直接写入 RGB888 DMA 缓冲区，随后由 RGA 缩放和补边。
+使用 USB 3.0 模式时，先把海康 MV-CH100-60UC 接到 ELF2 的 USB 3.0 Type-A 口，再以 root 运行 `./run.sh`。脚本确认相机在 `fcd00000.usb` 主控上以 5000 Mbit/s 连接，应用运行期间将 DDR 最低频率设为至少 1560 MHz，并把 PHP 通路的访存优先级设为 5。程序退出时恢复这两项设置。
+`usb3_exposure_us=3000` 为匹配到的 USB 3.0 相机指定 3 ms 手动曝光。设为 `500` 时使用 0.5 ms，此档在整机上实测约 35.6 FPS。USB 2.0、其他相机和直接启动可执行文件使用独立的 `exposure_us=5000`。删除 `usb3_exposure_us` 或将其设为 `0` 可停用该模式。曝光对真实目标的检出效果需用现场光照验证。
 缺少相机配置项时，应用采用 YUYV422、2×2 合并、自动曝光和 100 ms 定时取帧。ELF2 上可通过 `pixel_format=yuyv422`、`exposure_us=0`、`frame_driven=false` 和 `poll_interval_ms=30` 回到此前的 4×4 YUYV422 定时配置。
 ELF2 的 USB 2.0 实测 BayerGR8 输出 1024×614、每帧 628736 字节。30 秒带屏测试收到 923 帧并全部完成 RGA，697 帧完成 YOLO 检测，约 23.19 FPS，零推理失败。
 RK3588 实测 DSI 为 1024×600，EGLFS 可用；RK3568 的 linuxfb 配置待旧 SDK 和实板回归。
-目前保留历史标定代码但不使用未确认的物理坐标矩阵，外部设备为离线状态；Qt 不打开物理串口或发送控制指令。
-`serial/mode=offline` 用于标明当前验收配置，不是外部输出启用开关。
+实时相机可在「相机标定」中配置 9 个拟合点和 4 个独立验证点。操作与存储位置见[平面标定指南](CALIBRATION.md)。在没有匹配的有效标定时仅显示像素，禁止电压下发。
+部署新版本时一并更新安装包内的 OpenCV 库，标定增加 calib3d、features2d、flann、highgui。保留板上的 `calibration/` 目录。
+`serial/mode=offline` 禁用电源下发。RK3588 的 `manual` 模式需要点击按钮并确认串口才开始连续写入。部署时保留已有标定，核对配置文件中的串口模式和设备名。详见[电源下发和模拟测试](../Serial_Modbus/README.md)。
 
 将完整安装目录拷贝到对应板端，从目录中执行：
 
@@ -44,10 +50,11 @@ RK3588 实测 DSI 为 1024×600，EGLFS 可用；RK3568 的 linuxfb 配置待旧
 ```bash
 ./run.sh --smoke-static
 ./run.sh --smoke-video
+./run.sh --smoke-calibration
 ./run.sh --smoke-camera
 ```
 
-静态测试在实际窗口中加载原工程图片、触发检测按钮并保存界面预览；视频测试生成临时 MJPEG 视频、通过实际 Qt 定时器检测并检查 EOF 清理；
+静态测试检查红蓝色块显示、灰度和 PNG 保存回读，并在实际窗口中加载原工程图片、触发检测按钮及保存界面预览；视频测试生成临时 MJPEG 视频、通过实际 Qt 定时器检测并检查 EOF 清理；
 相机测试在实际 Qt 窗口运行两轮 5 秒，验证相机、DMA、RGA、NPU、绘制及停止重启。
 可通过 `QT_QPA_PLATFORM=offscreen` 进行不占用屏幕的静态回归。预览截图仅保留在本地，不纳入 Git。
 实时采集、检测、绘制及跳帧的统一测量方法和历次结果见 [性能记录](PERFORMANCE.md)。

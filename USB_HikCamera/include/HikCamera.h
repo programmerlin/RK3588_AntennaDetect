@@ -9,6 +9,7 @@
 #include <atomic>
 #include <mutex>
 #include <cstdint>
+#include <string>
 
 #include <opencv2/core.hpp>
 #include <opencv2/videoio.hpp>
@@ -64,6 +65,11 @@ public:
         * @return: 初始化成功返回true，失败返回false
     */
     bool Camera_Init();
+    const std::string& usbSerial() const { return usbSerial_; }
+    int captureWidth() const { return captureWidth_; }
+    int captureHeight() const { return captureHeight_; }
+    int offsetX() const { return offsetX_; }
+    int offsetY() const { return offsetY_; }
 
     /*
         * @brief: 打开设备并准备开始采集
@@ -111,7 +117,14 @@ public:
     bool get_converted_frame(cv::Mat& rgbImage, unsigned int timeoutMs);
 
     // 消费线程等待新帧。停止时先清除 running，再唤醒队列。
-    bool wait_for_converted_frame(cv::Mat& rgbImage, const std::atomic<bool>& running);
+    struct ReturnDmaFrame {
+        DmaBufferPool* pool;
+        void operator()(DmaBuffer_t* frame) const { pool->release_buffer(frame); }
+    };
+    using DmaFrame = std::unique_ptr<DmaBuffer_t, ReturnDmaFrame>;
+    DmaFrame wait_for_dma_frame(const std::atomic<bool>& running);
+    bool wait_for_converted_frame(cv::Mat& rgbImage, const std::atomic<bool>& running,
+                                  std::chrono::steady_clock::time_point* convertedAt = nullptr);
     void wake_frame_waiters();
 
     /**
@@ -147,7 +160,12 @@ public:
     DmaBufferPool yoloPool;                      ///< YOLO 内存 (经 RGA 转换的 RGB 图像)
 
 private:
+    std::string usbSerial_;
+    int captureWidth_ = 0, captureHeight_ = 0;
+    int offsetX_ = -1, offsetY_ = -1;
     bool copy_latest_frame(cv::Mat& rgbImage, DmaBuffer_t* latest);
+    DmaFrame keep_latest_frame(DmaBuffer_t* latest);
+    bool copy_dma_frame(cv::Mat& rgbImage, const DmaFrame& frame);
 
     /**
      * @brief SDK底层抓取图像的回调函数 (静态成员)

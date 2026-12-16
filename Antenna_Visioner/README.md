@@ -27,11 +27,11 @@ export LD_LIBRARY_PATH="$PWD/lib:$PWD/lib/ThirdParty${LD_LIBRARY_PATH:+:$LD_LIBR
 
 ## 图像接口与数据流
 
-- `HikCamera::get_converted_frame` 输出 640×640 RGB888；进入 OpenCV 显示接口前转换为 BGR。
-- `Antenna_Visioner::detect_once` 的输入输出均为 BGR `CV_8UC3`，支持普通、非连续 Mat；绘制后的坐标与传入 Mat 一致。
-- `get_rga_mat` 保留现有业务调用接口，返回预分配的 BGR 显示/工作 Mat。真实推理输入 DMA 由 `Antenna_Visioner` 内部管理，
+- `HikCamera::get_converted_frame` 输出 640×640 RGB888；显示和绘制使用 RGB 工作图。
+- `Antenna_Visioner::detect_once_rgb` 的输入输出均为 RGB `CV_8UC3`，支持普通、非连续 Mat；绘制后的坐标与传入 Mat 一致。已有 BGR 调用方须先转换为 RGB。
+- `get_rga_mat` 返回预分配的 RGB 显示/工作 Mat。真实推理输入 DMA 由 `Antenna_Visioner` 内部管理，
   按图像尺寸和 16 像素 stride 对齐复用，不再把任意 Mat 与不匹配的 fd 混用。
-- BGR→RGB 写入私有 DMA 后完成缓存同步，RGA 硬件 Letterbox 直接写入 RKNN 输入内存，沿用阶段 3 的 NPU 零拷贝接口。
+- 普通图像路径复制 RGB 像素到私有 DMA 后完成缓存同步，RGA 硬件 Letterbox 直接写入 RKNN 输入内存。相机共享 DMA 路径直接使用 RGA 的输出，不需要上述输入预处理。
   这不等于整个采集链路完全零拷贝（相机到 OpenCV 显示仍保留复制）。
 - Qt 集成回归后，RK3588 的 RKNN 输入改用 DMA32 外部分配并绑定，兼容 RGA2 地址限制；RK3568 沿用 Runtime 内部分配。
 

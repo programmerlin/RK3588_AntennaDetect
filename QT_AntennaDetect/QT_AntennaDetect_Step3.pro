@@ -13,6 +13,10 @@ MOC_DIR = $$OUT_PWD/moc
 RCC_DIR = $$OUT_PWD/rcc
 UI_DIR = $$OUT_PWD/ui
 DESTDIR = $$PWD/install/$$TARGET_SOC
+equals(CAMERA_PROFILE, 1) {
+    DEFINES += ANTENNA_CAMERA_PROFILE
+    DESTDIR = $$PWD/install/$${TARGET_SOC}-profile
+}
 
 THIRD_PARTY = $$PWD/../3rdparty
 equals(TARGET_SOC, rk3588) {
@@ -41,7 +45,11 @@ INCLUDEPATH += $$PWD/include \
                $$THIRD_PARTY/libdrm/include/libdrm
 
 SOURCES += src/main.cpp \
+           src/plane_calibration.cpp \
+           src/calibration_page.cpp \
+           src/calibration_smoke.cpp \
            src/widget.cpp \
+           src/power_output.cpp \
            ../Antenna_Visioner/src/Antenna_visioner.cpp \
            ../Antenna_Visioner/src/postprocess.cc \
            ../Antenna_Visioner/src/yolov8_zero_copy.cc \
@@ -51,11 +59,13 @@ SOURCES += src/main.cpp \
            ../3rdparty/utils/image_utils.c \
            ../3rdparty/allocator/dma_alloc.cpp \
            ../ResMLP/src/ResMLP.cpp \
+           ../Serial_Modbus/src/PowerLink.cpp \
            ../Serial_Modbus/src/ModbusComm.cpp
-HEADERS += include/widget.h
+HEADERS += include/widget.h include/plane_calibration.h include/calibration_page.h
 FORMS += ui/widget.ui
 
 LIBS += $$THIRD_PARTY/rknpu2/lib/librknnrt.so \
+        $$THIRD_PARTY/opencv/lib/libopencv_calib3d.so \
         $$THIRD_PARTY/libhikvision/lib/libMvCameraControl.so \
         $$THIRD_PARTY/opencv/lib/libopencv_videoio.so \
         $$THIRD_PARTY/opencv/lib/libopencv_imgcodecs.so \

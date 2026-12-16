@@ -8,3 +8,5 @@
 /Serial_Modbus/build.sh text eol=lf
 /QT_AntennaDetect/build.sh text eol=lf
 /QT_AntennaDetect/run.sh text eol=lf
+/QT_AntennaDetect/benchmark_cpu_ab.sh text eol=lf
+/QT_AntennaDetect/run_camera_profile.sh text eol=lf

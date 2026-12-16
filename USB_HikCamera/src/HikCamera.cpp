@@ -10,6 +10,9 @@
 #include "im2d.h"
 #include "dma_alloc.h"
 #include "drmrga.h"
+#if defined(ANTENNA_CAMERA_PROFILE)
+#include "camera_profile.h"
+#endif
 
 namespace {
 std::mutex sdkMutex;
@@ -127,13 +130,19 @@ bool HikCamera::Camera_Init()
     }
 
     // 选择设备并创建句柄
-    nRet = MV_CC_CreateHandle(&deviceHandle_, stDeviceList.pDeviceInfo[cameraDeviceIndex_]);
+    auto* selected = stDeviceList.pDeviceInfo[cameraDeviceIndex_];
+    nRet = MV_CC_CreateHandle(&deviceHandle_, selected);
     if (MV_OK != nRet)
     {
         printf("MV_CC_CreateHandle fail! nRet [%x]\n", nRet);
         return false;
     }
 
+    if (selected->nTLayerType == MV_USB_DEVICE) {
+        const auto& serial = selected->SpecialInfo.stUsb3VInfo.chSerialNumber;
+        const auto* text = reinterpret_cast<const char*>(serial);
+        usbSerial_.assign(text, strnlen(text, sizeof(serial)));
+    }
     cameraStatus_ = CameraStatus::INITED;   //强制设置枚举为初始化状态
     return true;
 }
@@ -328,6 +337,11 @@ bool HikCamera::Camera_Open(unsigned int binning, MvGvspPixelType pixelFormat, f
         }
     }
 
+    captureWidth_ = static_cast<int>(stWidth.nCurValue);
+    captureHeight_ = static_cast<int>(stHeight.nCurValue);
+    MVCC_INTVALUE x{}, y{};
+    offsetX_ = MV_CC_GetIntValue(deviceHandle_, "OffsetX", &x) == MV_OK ? int(x.nCurValue) : -1;
+    offsetY_ = MV_CC_GetIntValue(deviceHandle_, "OffsetY", &y) == MV_OK ? int(y.nCurValue) : -1;
     pixelFormat_ = pixelFormat;
     cameraStatus_ = CameraStatus::OPENED;   //强制设置枚举为打开状态
     printf("[Camera_Open] Camera ready (grabbing not started yet)\n");
@@ -351,12 +365,21 @@ bool HikCamera::get_converted_frame(cv::Mat& rgbImage, unsigned int timeoutMs)
     return copy_latest_frame(rgbImage, latest);
 }
 
-bool HikCamera::wait_for_converted_frame(cv::Mat& rgbImage, const std::atomic<bool>& running)
+HikCamera::DmaFrame HikCamera::wait_for_dma_frame(const std::atomic<bool>& running)
 {
     DmaBuffer_t* latest = nullptr;
-    return cameraStatus_ == CameraStatus::OPENED &&
-           yoloTaskQueue.wait_pop(latest, running) &&
-           copy_latest_frame(rgbImage, latest);
+    if (cameraStatus_ != CameraStatus::OPENED || !yoloTaskQueue.wait_pop(latest, running))
+        return DmaFrame(nullptr, {&yoloPool});
+    return keep_latest_frame(latest);
+}
+
+bool HikCamera::wait_for_converted_frame(cv::Mat& rgbImage, const std::atomic<bool>& running,
+                                        std::chrono::steady_clock::time_point* convertedAt)
+{
+    auto frame = wait_for_dma_frame(running);
+    if (frame && convertedAt)
+        *convertedAt = frame->convertedAt;
+    return copy_dma_frame(rgbImage, frame);
 }
 
 void HikCamera::wake_frame_waiters()
@@ -366,6 +389,11 @@ void HikCamera::wake_frame_waiters()
 
 bool HikCamera::copy_latest_frame(cv::Mat& rgbImage, DmaBuffer_t* latest)
 {
+    return copy_dma_frame(rgbImage, keep_latest_frame(latest));
+}
+
+HikCamera::DmaFrame HikCamera::keep_latest_frame(DmaBuffer_t* latest)
+{
     DmaBuffer_t* temp = nullptr;
     // 继续弹出队列中剩余的旧帧并释放，只保留最新的一帧
     while (yoloTaskQueue.try_pop(temp)) {
@@ -374,30 +402,25 @@ bool HikCamera::copy_latest_frame(cv::Mat& rgbImage, DmaBuffer_t* latest)
         ++skipped_;
     }
 
-    if (!latest || !latest->virtAddr) {
-        if (latest) yoloPool.release_buffer(latest);
-        return false;
-    }
+    DmaFrame frame(latest, {&yoloPool});
+    if (frame && !frame->virtAddr)
+        frame.reset();
+    return frame;
+}
 
+bool HikCamera::copy_dma_frame(cv::Mat& rgbImage, const DmaFrame& frame)
+{
     // 将 DMA 缓冲区的 RGB 数据深拷贝到输出 Mat
-    if (dma_sync_device_to_cpu(latest->dmaFd) != 0) {
-        yoloPool.release_buffer(latest);
+    if (!frame || dma_sync_device_to_cpu(frame->dmaFd) != 0)
         return false;
-    }
     try {
-        cv::Mat dmaMat(latest->height, latest->width, CV_8UC3, latest->virtAddr);
+        cv::Mat dmaMat(frame->height, frame->width, CV_8UC3, frame->virtAddr);
         dmaMat.copyTo(rgbImage);
     } catch (...) {
-        dma_sync_cpu_to_device(latest->dmaFd);
-        yoloPool.release_buffer(latest);
+        dma_sync_cpu_to_device(frame->dmaFd);
         return false;
     }
-    const int syncResult = dma_sync_cpu_to_device(latest->dmaFd);
-
-    // 释放 DMA 缓冲区回内存池
-    yoloPool.release_buffer(latest);
-
-    return syncResult == 0;
+    return dma_sync_cpu_to_device(frame->dmaFd) == 0;
 }
 
 //图像获取函数，适用于同步获取图像的场景（不使用回调模式时调用）
@@ -625,9 +648,19 @@ void HikCamera::rga_dispatch_thread_func()
             DmaBuffer_t* dstBuffer = yoloPool.get_buffer(); //从YOLO内存池中获取一块空闲的目标DMA Buffer用于存储RGA转换后的RGB图像，注意这里没有等待机制，如果池中没有可用的Buffer了，就直接丢弃当前帧的数据，避免了阻塞RGA线程和占用过多内存资源的风险
             if (dstBuffer != nullptr) {
                 auto start_time = std::chrono::high_resolution_clock::now();
+#if defined(ANTENNA_CAMERA_PROFILE)
+                using namespace CameraProfile;
+                record(Stage::RgaWait, srcBuffer->queuedForRgaAt);
+                const auto rgaStarted = mark();
+                dstBuffer->callbackAt = srcBuffer->callbackAt;
+#endif
                 const bool rgaSuccess = rga_letterbox(srcBuffer, dstBuffer);
                 if (rgaSuccess) {
+#if defined(ANTENNA_CAMERA_PROFILE)
+                    record(Stage::Rga, rgaStarted);
+#endif
                     ++hardwareConverted_;
+                    dstBuffer->convertedAt = std::chrono::steady_clock::now();
                     yoloTaskQueue.push(dstBuffer); //将转换后的RGB图像放入YOLO任务队列，等待引擎推理
                 } else {
                     printf("[RGA] Hardware conversion FAILED, trying CPU fallback...\n");
@@ -679,6 +712,7 @@ void HikCamera::rga_dispatch_thread_func()
                         if (srcSync || dstSync)
                             throw std::runtime_error("DMA sync END failed");
                         ++cpuConverted_;
+                        dstBuffer->convertedAt = std::chrono::steady_clock::now();
                         yoloTaskQueue.push(dstBuffer);
                     } catch (const std::exception& e) {
                         printf("CPU fallback exception: %s\n", e.what());
@@ -791,6 +825,10 @@ void __stdcall HikCamera::image_callback_ex2(MV_FRAME_OUT* pstFrame, void *pUser
     HikCamera* camera = static_cast<HikCamera*>(pUser);
     if (!camera || !camera->isRunning_)
         return;
+#if defined(ANTENNA_CAMERA_PROFILE)
+    using namespace CameraProfile;
+    const auto callbackStarted = mark();
+#endif
     ++camera->received_;
     if (!pstFrame || !pstFrame->pBufAddr ||
         pstFrame->stFrameInfo.enPixelType != camera->pixelFormat_) {
@@ -812,7 +850,14 @@ void __stdcall HikCamera::image_callback_ex2(MV_FRAME_OUT* pstFrame, void *pUser
     }
     bool written = true;
     if (camera->pixelFormat_ == PixelType_Gvsp_BayerGR8) {
+#if defined(ANTENNA_CAMERA_PROFILE)
+        const auto bayerStarted = mark();
+#endif
         written = demosaicBayerGR8(pstFrame->pBufAddr, buffer->width, buffer->height, buffer->virtAddr);
+#if defined(ANTENNA_CAMERA_PROFILE)
+        if (written)
+            record(Stage::Bayer, bayerStarted);
+#endif
     } else {
         memcpy(buffer->virtAddr, pstFrame->pBufAddr, camera->nPayloadSize_);
     }
@@ -827,9 +872,16 @@ void __stdcall HikCamera::image_callback_ex2(MV_FRAME_OUT* pstFrame, void *pUser
             camera->sourcePool.release_buffer(buffer);
             return;
         }
+#if defined(ANTENNA_CAMERA_PROFILE)
+        buffer->callbackAt = callbackStarted;
+        buffer->queuedForRgaAt = mark();
+#endif
         camera->rgaTaskQueue_.push(buffer);
     }
     camera->queueCv_.notify_one();
+#if defined(ANTENNA_CAMERA_PROFILE)
+    record(Stage::Callback, callbackStarted);
+#endif
 }
 
 HikCameraStats HikCamera::stats() const

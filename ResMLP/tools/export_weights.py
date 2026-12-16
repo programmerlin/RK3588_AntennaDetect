@@ -68,25 +68,15 @@ class BasicBlock(nn.Module):
 
 
 class LightResNet(nn.Module):
-    def __init__(self, input_dim=20, output_dim=8):
+    def __init__(self, input_dim=20, output_dim=8, width=64):
         super().__init__()
 
-        self.layers = nn.Sequential(
-            # -------- 前段：不加残差 --------
-            BasicBlock(input_dim, 64,  use_shortcut=False),
-            BasicBlock(64,        128, use_shortcut=False),
-
-            # -------- 中段：加残差 --------
-            BasicBlock(128, 256, use_shortcut=True),
-            BasicBlock(256, 128, use_shortcut=True),
-
-            # -------- 压缩段：不加残差 --------
-            BasicBlock(128, 64, use_shortcut=False),
-            BasicBlock(64,  32, use_shortcut=False),
-
-            nn.Dropout(0.2),
-            nn.Linear(32, output_dim)
-        )
+        dimensions = [input_dim, width, 2*width, 4*width, 2*width, width, width//2]
+        blocks = [
+            BasicBlock(start, end, use_shortcut=index in (2, 3))
+            for index, (start, end) in enumerate(zip(dimensions, dimensions[1:]))
+        ]
+        self.layers = nn.Sequential(*blocks, nn.Dropout(0.2), nn.Linear(dimensions[-1], output_dim))
 
     def forward(self, x):
         return self.layers(x)

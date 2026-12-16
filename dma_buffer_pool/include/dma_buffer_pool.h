@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <vector>
 
@@ -22,6 +23,11 @@ struct DmaBuffer_t {
     int bufferSize;          ///< 内存块的实际字节大小
     int width;               ///< 图像宽度
     int height;              ///< 图像高度
+    std::chrono::steady_clock::time_point convertedAt;
+#if defined(ANTENNA_CAMERA_PROFILE)
+    std::chrono::steady_clock::time_point callbackAt;
+    std::chrono::steady_clock::time_point queuedForRgaAt;
+#endif
     DmaBuffer_t* next;       ///< 指向下一个空闲节点的指针
 
     DmaBuffer_t() : dmaFd(-1), virtAddr(nullptr), ifUse(false), 

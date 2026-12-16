@@ -69,12 +69,14 @@ bool runImage(const char* imagePath)
     if (!visioner.init_system())
         return fail("initialize model without a camera");
 
-    const cv::Mat original = cv::imread(imagePath, cv::IMREAD_COLOR);
-    if (original.empty())
+    const cv::Mat inputBgr = cv::imread(imagePath, cv::IMREAD_COLOR);
+    if (inputBgr.empty())
         return fail("read sample image");
+    cv::Mat original;
+    cv::cvtColor(inputBgr, original, cv::COLOR_BGR2RGB);
     cv::Mat frame = original.clone();
     std::vector<DetectionResult> first;
-    if (!visioner.detect_once(frame, first) || !validResults(frame, first) || first.empty())
+    if (!visioner.detect_once_rgb(frame, first) || !validResults(frame, first) || first.empty())
         return fail("positive static sample");
 
     for (const auto& item : first)
@@ -82,26 +84,28 @@ bool runImage(const char* imagePath)
                   << " box=" << item.box[0] << "," << item.box[1] << ","
                   << item.box[2] << "," << item.box[3] << std::endl;
 
-    if (!cv::imwrite("visioner_static.jpg", frame))
+    cv::Mat outputBgr;
+    cv::cvtColor(frame, outputBgr, cv::COLOR_RGB2BGR);
+    if (!cv::imwrite("visioner_static.jpg", outputBgr))
         return fail("save static result");
 
     cv::Mat blank(original.size(), CV_8UC3, cv::Scalar(0, 0, 0));
     std::vector<DetectionResult> results = first;
-    if (!visioner.detect_once(blank, results) || !results.empty())
+    if (!visioner.detect_once_rgb(blank, results) || !results.empty())
         return fail("negative frame retained an old detection");
 
     cv::Mat parent(original.rows, original.cols + 16, CV_8UC3, cv::Scalar(123, 123, 123));
     cv::Mat roi = parent(cv::Rect(0, 0, original.cols, original.rows));
     original.copyTo(roi);
-    if (roi.isContinuous() || !visioner.detect_once(roi, results) ||
+    if (roi.isContinuous() || !visioner.detect_once_rgb(roi, results) ||
         !validResults(roi, results) || !sameResults(first, results))
         return fail("non-contiguous OpenCV image");
 
     cv::Mat empty;
-    if (visioner.detect_once(empty, results) || !results.empty())
+    if (visioner.detect_once_rgb(empty, results) || !results.empty())
         return fail("invalid input did not clear results");
 
-    std::cout << "PASS: standalone BGR input, positive/negative images and stride regression" << std::endl;
+    std::cout << "PASS: standalone RGB input, positive/negative images and stride regression" << std::endl;
     return true;
 }
 
@@ -138,9 +142,9 @@ bool runCamera(int cameraIndex, int seconds, int rounds)
                 return fail("unexpected camera RGB frame layout");
             if (std::chrono::steady_clock::now() < settle)
                 continue;
-            cv::cvtColor(rgb, frame, cv::COLOR_RGB2BGR);
+            rgb.copyTo(frame);
             const auto begin = std::chrono::steady_clock::now();
-            if (!visioner.detect_once(frame, results) || !validResults(frame, results))
+            if (!visioner.detect_once_rgb(frame, results) || !validResults(frame, results))
                 return fail("camera inference or bounding box");
             const double latency = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - begin).count();
@@ -182,11 +186,15 @@ bool runCamera(int cameraIndex, int seconds, int rounds)
             return fail("camera/RGA/NPU pipeline or DMA pool recycling");
     }
 
-    if (preview.empty() || !cv::imwrite("visioner_camera.jpg", preview) || !camera.Camera_Close())
+    if (preview.empty())
+        return fail("no camera image to save");
+    cv::Mat previewBgr;
+    cv::cvtColor(preview, previewBgr, cv::COLOR_RGB2BGR);
+    if (!cv::imwrite("visioner_camera.jpg", previewBgr) || !camera.Camera_Close())
         return fail("save image or close camera");
     if (!everyRoundDetected)
         return fail("no antenna detection in at least one round (check scene and model)");
-    std::cout << "PASS: actual camera -> DMA -> RGA -> RKNN -> BGR detection result" << std::endl;
+    std::cout << "PASS: actual camera -> DMA -> RGA -> RKNN -> RGB detection result" << std::endl;
     return true;
 }
 }
